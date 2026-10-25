@@ -156,6 +156,34 @@ def count_recent(credential: str, window_seconds: int, decision: str = ALLOWED, 
     return count
 
 
+REDIRECT_BLOCKED_PREFIX = "redirect blocked"
+
+
+def count_sent(credential: str, window_seconds: int, now: Optional[float] = None) -> int:
+    """Count events in which the credential actually left the machine.
+
+    That is every ALLOWED event plus blocked redirects: a 3xx is refused, but
+    the credential had already been sent to the allowed host that answered it,
+    so the request must count toward the rate limit even though its audit
+    decision is BLOCKED.
+    """
+    if now is None:
+        now = time.time()
+    cutoff = now - window_seconds
+    count = 0
+    for event in read_events(limit=0, credential=credential):
+        decision = event.get("decision")
+        reason = event.get("reason", "") or ""
+        sent = decision == ALLOWED or (
+            decision == BLOCKED and reason.startswith(REDIRECT_BLOCKED_PREFIX))
+        if not sent:
+            continue
+        ts = _parse_ts(event.get("ts", ""))
+        if ts is not None and ts >= cutoff:
+            count += 1
+    return count
+
+
 def summarize_blocked(min_count: int = 1) -> list[dict]:
     """Group blocked events by (credential, reason) for anomaly review.
 

@@ -307,6 +307,7 @@ Agent Keychain implements defense-in-depth against credential exposure in AI age
 | **Domain Binding** | Per-credential allowed-domain enforcement | Token exfiltration to attacker-controlled endpoints |
 | **Request Scoping** | Per-credential HTTP method + path allowlist | Over-broad use of a credential (least privilege) |
 | **Smuggling Guard** | Scan of outbound URL/body for credentials | Exfiltrating a second secret via an allowed host |
+| **No-Redirect Proxy** | Credential-bearing requests never follow 3xx redirects | An allowed host bouncing the token to another host (urllib copies Authorization on redirect) |
 | **Response DLP** | Redaction of secrets in API responses | Secrets (e.g. freshly issued tokens) leaking back to the agent |
 | **Credential Guard** | Pattern-based redaction | Secrets leaking into LLM context window |
 | **Hook Enforcement** | Path-blocklist + content scan on reads | Agent reading credential files directly |

@@ -21,6 +21,7 @@ import os
 import base64
 import urllib.request
 import urllib.error
+from urllib.parse import urlparse
 
 # Allow imports from project root regardless of working directory
 _project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -42,6 +43,91 @@ def _build_auth_header(auth_type: str, secret: str) -> tuple[str, str]:
     else:
         # Default: bearer token
         return ("Authorization", f"Bearer {secret}")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse to follow redirects.
+
+    urllib's default handler copies the original request's headers -- including
+    the injected Authorization header -- onto the redirected request. Domain and
+    scope policy is enforced once, on the URL the agent asked for, so following
+    a redirect would let an allowed host forward the credential to any other
+    host (and potentially change the method). Returning None makes urllib
+    surface the 3xx as an HTTPError, which we report as a blocked redirect.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _redirect_target_host(headers, secret: str) -> str:
+    """Hostname of the Location header, or "" if it carries credential material.
+
+    The redirect target is reported back to the agent and written to the audit
+    log, so it must pass the same outbound DLP as a response body: if the
+    server reflected the injected secret (or anything secret-shaped) into the
+    Location, we drop the target entirely rather than echo it anywhere. The
+    raw header is scrubbed before parsing because urlparse lowercases hostnames,
+    which would defeat the exact-match layer.
+    """
+    location = headers.get("Location", "") if headers is not None else ""
+    if not location:
+        return ""
+    safe, redacted = scrub_response(location, secret)
+    if safe != location or redacted:
+        return ""
+    return urlparse(location).hostname or ""
+
+
+def _perform_request(url: str, method: str, body: str, header_name: str, header_value: str, secret: str) -> dict:
+    """Send one credential-bearing request; never follow redirects."""
+    try:
+        data = body.encode("utf-8") if body else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header(header_name, header_value)
+        req.add_header("User-Agent", "agent-keychain-mcp/0.1")
+        if data:
+            req.add_header("Content-Type", "application/json")
+
+        with _opener.open(req, timeout=15) as resp:
+            resp_body = resp.read().decode("utf-8", errors="replace")
+
+            # Outbound DLP: scrub the injected credential (echo-back) AND
+            # redact any other secrets the response itself carries.
+            safe_body, redacted = scrub_response(resp_body, secret)
+
+            return {
+                "success": True,
+                "status": resp.status,
+                "body": safe_body,
+                "redacted": redacted,
+            }
+
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            target = _redirect_target_host(exc.headers, secret)
+            return {
+                "success": False,
+                "status": exc.code,
+                "redirect_blocked": True,
+                "redirect_host": target,
+                "error": (
+                    f"Redirect blocked: {exc.code} to "
+                    f"{target or 'an unparseable location'}. Redirects are never followed "
+                    f"with a credential attached; request the final URL explicitly so it "
+                    f"passes domain and scope policy."
+                ),
+            }
+        return {"success": False, "error": f"HTTP Error: {exc.code}", "status": exc.code}
+    except urllib.error.URLError as exc:
+        return {"success": False, "error": f"Could not connect to {url} — {exc.reason}"}
+    except TimeoutError:
+        return {"success": False, "error": f"Request to {url} timed out after 15 seconds."}
+    except Exception as exc:
+        return {"success": False, "error": f"Request failed — {type(exc).__name__}"}
 
 
 def _resolve_auth_type(vault: KeychainVault, credential_name: str, requested_auth_type: str | None) -> str:
@@ -143,38 +229,8 @@ def main() -> None:
     # --- Make the HTTP request (credential scrubbed on context exit) ---
     with secure_secret as ss:
         secret = ss.value
-        try:
-            data = body.encode("utf-8") if body else None
-            req = urllib.request.Request(url, data=data, method=method)
-
-            header_name, header_value = _build_auth_header(resolved_auth_type, secret)
-            req.add_header(header_name, header_value)
-            req.add_header("User-Agent", "agent-keychain-mcp/0.1")
-            if data:
-                req.add_header("Content-Type", "application/json")
-
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                resp_body = resp.read().decode("utf-8", errors="replace")
-
-                # Outbound DLP: scrub the injected credential (echo-back) AND
-                # redact any other secrets the response itself carries.
-                safe_body, redacted = scrub_response(resp_body, secret)
-
-                result = {
-                    "success": True,
-                    "status": resp.status,
-                    "body": safe_body,
-                    "redacted": redacted,
-                }
-
-        except urllib.error.HTTPError as exc:
-            result = {"success": False, "error": f"HTTP Error: {exc.code}", "status": exc.code}
-        except urllib.error.URLError as exc:
-            result = {"success": False, "error": f"Could not connect to {url} — {exc.reason}"}
-        except TimeoutError:
-            result = {"success": False, "error": f"Request to {url} timed out after 15 seconds."}
-        except Exception as exc:
-            result = {"success": False, "error": f"Request failed — {type(exc).__name__}"}
+        header_name, header_value = _build_auth_header(resolved_auth_type, secret)
+        result = _perform_request(url, method, body, header_name, header_value, secret)
 
     sys.stdout.write(json.dumps(result))
     sys.stdout.flush()

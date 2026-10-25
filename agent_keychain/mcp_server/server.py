@@ -167,7 +167,7 @@ def secure_http_request(credential_name: str, url: str, method: str = "GET", bod
 
     # Enforce a per-credential rate limit (requests per 60s), if set.
     if entry.rate_limit_per_min:
-        recent = audit_log.count_recent(credential_name, 60, decision=audit_log.ALLOWED)
+        recent = audit_log.count_sent(credential_name, 60)
         if recent >= entry.rate_limit_per_min:
             audit_log.record(credential_name, host, method, audit_log.BLOCKED, "rate limit exceeded")
             log.warning("Blocked request: credential '%s' over rate limit (%d/min)", credential_name, entry.rate_limit_per_min)
@@ -201,6 +201,16 @@ def secure_http_request(credential_name: str, url: str, method: str = "GET", bod
             log.info("Redacted %s from response of %s %s", kinds, method, host)
             header = f"[Response DLP: redacted {kinds} from the response]\n\n"
         return f"{header}Status: {result['status']}\n\n{result['body']}"
+    elif result.get("redirect_blocked"):
+        # The allowed host tried to bounce us elsewhere. The credential was sent
+        # only to the policy-checked host; the hop was refused, so the audit
+        # trail records a block on the credential's behalf, not a failed call.
+        target = result.get("redirect_host") or "?"
+        audit_log.record(credential_name, host, method, audit_log.BLOCKED,
+                         f"{audit_log.REDIRECT_BLOCKED_PREFIX} -> {target}", status=result.get("status"))
+        log.warning("Blocked redirect: %s %s -> %s (credential '%s' not forwarded)",
+                    method, host, target, credential_name)
+        return f"Error: {result.get('error', 'Redirect blocked')}"
     else:
         audit_log.record(credential_name, host, method, audit_log.ALLOWED, result.get("error", "request failed"),
                          status=result.get("status"), success=False)
