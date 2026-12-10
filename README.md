@@ -26,7 +26,7 @@ Agent                    Agent Keychain                  External API
 
 ## Components
 
-- **Vault** (`agent_keychain/vault/`) — credential store behind a pluggable backend: the OS keychain by default, or a file backend for headless/CI (`backends.py`). CI runs the suite on macOS (real keychain) and Linux (file backend). Windows is untested: the `keyring` library should reach Credential Manager, but the enforcement hook requires `bash` and `jq`. Includes `SecureString` for automatic memory scrubbing after use, and **domain binding** (`domain_policy.py`) so each credential can only be used against its allowed domains.
+- **Vault** (`agent_keychain/vault/`) — credential store behind a pluggable backend: the OS keychain by default, or a file backend for headless/CI (`backends.py`). CI runs the suite on macOS (real keychain) and Linux (file backend). Windows is untested end to end: the `keyring` library should reach Credential Manager and the hook is pure Python (no bash/jq), but the gateway service and file permissions have not been validated there. Includes `SecureString` for automatic memory scrubbing after use, and **domain binding** (`domain_policy.py`) so each credential can only be used against its allowed domains.
 - **MCP Server** (`agent_keychain/mcp_server/`) — Exposes credential-proxied tools to AI agents via the [Model Context Protocol](https://modelcontextprotocol.io/). Agents can make authenticated API calls without ever seeing raw secrets.
 - **Credential Guard** (`agent_keychain/guard/`) — Scans file contents and automatically redacts detected credentials (API keys, tokens, private keys, database URLs) before they reach the AI agent's context window.
 - **Process Isolation** (`agent_keychain/proxy/`) — Credential-bearing HTTP requests run in short-lived subprocesses that exit after completion, ensuring credentials never reside in the long-lived MCP server process memory.
@@ -51,7 +51,7 @@ pip install -e .
 agent-keychain install
 ```
 
-This registers a hook in Claude Code that automatically blocks file reads containing credentials and directs the agent to use `safe_read_file` instead. To remove:
+This registers the credential guard in Claude Code for two moments. **Before a tool runs** it blocks reads of credential files and commands whose output is a secret, directing the agent to `safe_read_file` / `secure_http_request` instead. **After a tool runs** it scans the tool's output — `grep`, `python -c`, `ps`, log tails, MCP results, anything — and replaces registered secrets (recognised by fingerprint, never by value), known key shapes and high-entropy secret-named assignments with `[REDACTED]` *before the model sees them*. An unregistered secret that surfaces this way raises a local alert naming the location so you can move it into the vault. To remove:
 
 ```bash
 agent-keychain uninstall
@@ -124,12 +124,33 @@ agent-keychain exec --credential aws-prod --env AWS_SECRET_ACCESS_KEY --sandbox 
 
 `--sandbox` is best-effort (macOS only, denies a fixed path list, no network restriction) and **fails closed** — if the sandbox isn't available it refuses to run rather than running unprotected. For hard isolation, run the agent in a container/VM.
 
-**Onboarding scan + import.** Agent Keychain only protects what's in its vault — but most leaks start with secrets already sitting in environment variables and dotfiles. `agent-keychain scan` checks your environment and common credential files and reports what it finds — only the location and credential type, never the secret value. Then `agent-keychain import` moves them in and (with `--scrub`) removes them from the source, keeping a `.bak`:
+**Onboarding scan + import.** Agent Keychain only protects what's in its vault — but most leaks start with secrets already sitting in environment variables and dotfiles. `agent-keychain scan` checks your environment and common credential files and reports what it finds — only the location and credential type, never the secret value. Then `agent-keychain import --scrub` moves them in and rewrites the file **in place**: LLM API keys are replaced by a *surrogate* that only the local gateway accepts (see below), everything else by a scrub marker. No plaintext backup is kept — a `.bak` would hold the very secret the rewrite removed. Other copies of the same values under your home directory are then found: dotenv-style files get their own surrogate, shell histories and logs are reported for you to clean by hand.
 
 ```bash
 agent-keychain scan                                    # what's exposed?
-agent-keychain import --from-file app-config --scrub   # move secrets into the vault, scrub the file
+agent-keychain import --from-file app-config --scrub   # move secrets into the vault, rewrite the file
 ```
+
+**Local gateway: third-party tools never get the real key.** Open-source tools that need an OpenAI, Anthropic or OpenRouter key normally receive it in full — if the tool (or one of its dependencies) is malicious, the key is gone. The gateway gives the tool a machine-local surrogate instead and points it at a loopback listener:
+
+```
+tool ──(surrogate, 127.0.0.1)──▶ agent-keychain gateway ──(real key)──▶ api.openai.com
+```
+
+`import --scrub` sets this up with no further configuration: the dotenv keeps its variable names, the value becomes a surrogate (`sk-akc-…`, `sk-ant-akc-…`), and a `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` line is added — the official SDKs honour both. The gateway is a socket-activated user service (launchd / `systemd --user`): nothing runs until a tool connects, and it exits when idle. Per request it authenticates the surrogate, enforces the service profile (supported endpoints, 4 MiB body cap, 20 req/min per surrogate, 250k tokens and an *estimated* $5 per day per credential), has an isolated worker inject the real key, and streams the response back while redacting any registered secret — SSE event by event, so a key split across chunks is still caught. A surrogate is worthless off this machine, revocable on its own (`agent-keychain revoke-key`) without rotating the real key, and attributed per file/project in the audit log. Unknown models are allowed (the token cap still applies) and raise a one-time alert; a model allowlist is opt-in. Every policy the credential carries in the vault — allowed domains, method/path scope, its own rate limit, `--require-approval` grant windows — applies to its surrogates exactly as it does to MCP requests: a surrogate can never widen what the credential may do.
+
+```bash
+agent-keychain gateway status            # service, listener, base URLs per provider
+agent-keychain keys                      # surrogates issued, verified / unverified, today's usage
+agent-keychain verify -- my-tool --flag  # run a tool and confirm it went through the gateway
+agent-keychain revoke-key sk-akc-abc123  # cut one tool off; the real key stays valid
+agent-keychain alerts                    # budget 80% / 100%, unknown models
+agent-keychain budget openai-api-key --daily-usd 20 --daily-tokens 2000000   # your limits, not ours
+```
+
+The defaults (estimated $5/day, 250k tokens/day, 20 req/min, 32k output tokens per request) are starting points; `agent-keychain budget <name>` shows the effective limits for a credential and lets you set any of them, or `--reset` back to the service defaults.
+
+Honest limits: a tool that hard-codes its endpoint or ignores the base URL variable cannot be protected this way (`verify` tells you); OpenRouter is usually reached through the OpenAI SDK with the base URL set *in code*, so the tool must expose that setting; Docker containers are not supported in this release (do not bind the listener to anything but loopback). The daily dollar figure is an estimate from a versioned price table, not a billing guarantee. Before the separate-account helper lands, the gateway runs as your user: it isolates the key from *tools and the agent's context*, not from malicious code already running as you.
 
 **MCP registration.** `agent-keychain register-mcp` writes the project `.mcp.json` (or `.cursor/mcp.json` with `--cursor`) so the client picks up the server without hand-editing config.
 
@@ -150,6 +171,58 @@ agent-keychain audit --suspicious          # group repeated blocks — a probing
 
 **Human-in-the-loop approval.** Mark a sensitive credential `store --require-approval` and it's blocked by default — the agent cannot use it on its own. A human opens a short, explicit window with `agent-keychain grant <name> --for 5m`; outside that window every request (HTTP or `exec`) is denied and audited. `agent-keychain revoke <name>` closes it immediately. This is a time-boxed grant rather than a synchronous prompt, so it works even with a headless MCP server. Approval-gated credentials also **fail closed on auditability**: if the audit log cannot be written, their use (HTTP or `exec`) is refused — a sensitive credential must never be used unaccountably. Ordinary credentials keep best-effort auditing.
 
+### Helper mode: the vault in its own OS account
+
+Everything above runs as *you* — the same account the agent runs as, so an agent that gets as far as running arbitrary code can reach the vault. Helper mode removes that: a daemon under a dedicated unprivileged account (`_agentkeychain` on macOS, `agent-keychain` on Linux) owns the vault, the policy engine, the isolated worker, the gateway listener, the surrogate registry and the audit log. Your processes — the MCP server inside Claude Code, the CLI, the hook — talk to it over a Unix socket whose peer credentials the daemon checks on every connection; nothing in your account holds a key any more.
+
+```bash
+agent-keychain helper plan                                  # read what install will do
+agent-keychain helper build-wheelhouse ./wheelhouse         # wheels of this exact version (no root)
+sudo agent-keychain helper install --wheelhouse ./wheelhouse
+sudo agent-keychain helper migrate                          # move user-mode credentials into the helper
+agent-keychain helper status
+```
+
+One `sudo`, once. The installer creates the account and a client group containing only you, installs the package into a root-owned venv that neither you nor the helper can modify, writes `/etc/agent-keychain/helper.json` (which switches every client into helper mode) and registers a socket-activated, always-warm launchd daemon or systemd service. From then on **helper mode fails closed**: if the daemon is not answering, requests are refused — nothing falls back to a user-mode vault.
+
+Until the human-approval channel of a later stage exists, changes that *widen* what a credential may do go through the administrator path and need `sudo`: `store`/`import`, `rotate`, `grant`, `allow-domain`, widening or clearing `scope`, raising a `budget`, `delete`, `alerts --ack`. Everything that looks or narrows works as you: `list`, `audit`, `alerts`, `keys`, `revoke`, `revoke-key`, tightening `scope`, lowering a `budget`, and every MCP request. The CLI prints the exact `sudo` command when it hits this. Credentials with an `exec` allowlist are not migrated — `exec` hands the full key to a process in your account, which is what the helper exists to prevent — and the helper refuses `exec`/`allow-command` outright.
+
+Honest limits: the helper's vault is a plaintext, account-separated file (a daemon cannot use the macOS data-protection keychain, Apple TN3137); it protects against your account, not against root or a compromised helper. Root-peer `sudo` is a privilege gate, not proof of a human: a passwordless sudo rule the agent can reach removes it. The hook launcher and Claude Code's settings stay in your account and remain editable by code running as you. Windows is not yet supported in helper mode.
+
+### Human approval without sudo (experimental)
+
+With the helper installed, the `sudo` administrator path above is only the bootstrap. Enroll an **approver device** and every decision that needs a human — a per-request or window approval, or a change that widens a credential — is a signature by a key only a human can use:
+
+```bash
+agent-keychain approver setup                               # macOS: a P-256 key inside the Secure Enclave,
+                                                            #   usable only with Touch ID / Face ID
+sudo agent-keychain approver add --label this-mac --public-key ~/.agent-keychain/approver.pub.pem
+agent-keychain approval-mode gh-token per-request           # quiet | window | per-request
+agent-keychain pending                                      # what is waiting
+agent-keychain approve                                      # Touch ID -> signs the helper's challenge
+```
+
+How it works: the helper issues a *challenge* — the exact bytes to sign, in a strict versioned text format that names the credential, its policy version, a digest of the effective request (or of the exact administrative change) and a human-readable summary derived from that digest's inputs, with a one-use nonce and an expiry. The approver signs those bytes; the helper verifies the signature against the enrolled key, consumes the challenge once, and only then dispatches the request or applies the change. An agent that runs as you can list pending challenges and cancel them, but cannot approve: it has no biometry. The request the agent made simply waits (up to 90 s) and succeeds when you approve, so no retry dance. `agent-keychain approve-broker` (a user-session loop) posts a desktop notification when something is pending; it never prompts by itself — you decide when to approve, so an agent cannot fatigue you into tapping.
+
+Defaults follow the product principle: LLM calls stay quiet (budgets are the guard), write-capable or destructive credentials should be `window` or `per-request`. The `software` approver kind (Linux, or `--kind software`) runs the same protocol with an Ed25519 key in a file; it is **demo only** — anything running as you can sign with it — and the helper labels it as such. The phone app of a later stage is another approver of the same protocol with an independent screen.
+
+### Split custody: the key is stored whole nowhere (experimental)
+
+With the helper installed, a credential can be **split**: it is XOR-split with a fresh random pad, k1 stays in the helper's vault and k2 goes to a *custodian* — a second machine you own (a Raspberry Pi, a home server, an old laptop) running `agent-keychain custodian serve`. The two talk over TLS 1.3 with both certificates pinned; pairing is you comparing the two fingerprints on the two screens. For one upstream attempt the isolated worker asks the custodian for k2, combines it with k1 in memory, sends the request and exits. The custodian decides on its own: it keeps a mirror of the credential's policy (domains, methods, paths, approval mode, rate), verifies the human approval statement's signature against the approver keys enrolled on it, refuses anything its policy would not allow, logs every decision, and never sees the request's secret.
+
+```bash
+# on the second host
+agent-keychain custodian init                      # identity; prints its fingerprint
+agent-keychain custodian trust helper.crt          # trust the helper's certificate (compare fingerprints!)
+agent-keychain custodian serve --listen 0.0.0.0:7443
+# on your machine
+agent-keychain custody init                        # helper identity; copy helper.crt to the custodian
+agent-keychain custody pair --host pi.local --port 7443 --server-cert custodian.crt
+agent-keychain split gh-token --custodian <id>
+```
+
+Read the label carefully: **split custody at rest; the full token is present during use.** It defeats a stolen disk image or exfiltrated helper state (k1 alone is random bytes), a stolen custodian (k2 alone likewise), and Mac root while the custodian refuses — and it moves policy enforcement to a device the Mac cannot rewrite. It does not defeat a compromised Mac that is granted even one release (it can keep the reassembled bearer token), nor a live memory read of the worker. Closing that is the MPC stage: the custodian's authorize/release protocol is its substrate, and the "combine then send" step is what MPC replaces with jointly producing the TLS record. Credentials with low entropy (passwords) should not be split — their fingerprint, kept for response redaction, would allow offline guessing from a stolen image. If a split credential was ever stored whole before, rotate it at the provider: splitting cannot un-expose the past.
+
 ### Headless / CI
 
 The OS keychain isn't available on CI runners or in containers. Select the file
@@ -162,9 +235,12 @@ export AGENT_KEYCHAIN_STORE=/run/secrets/agent-keychain.json   # 0600 JSON file
 agent-keychain store ci-token --type github
 ```
 
-The file backend stores secrets in a single owner-only JSON file — less
+The file backend stores secrets in an owner-only JSON file — less
 protected than a keychain (plaintext on disk), so use it where the runner's
-filesystem is already the trust boundary (ephemeral CI). For production secret
+filesystem is already the trust boundary (ephemeral CI). Vault metadata lives
+in a `.meta` sidecar next to it, so a metadata-only process (the gateway
+daemon) never parses the secrets file; stores from earlier versions are
+migrated by the first CLI access (`agent-keychain migrate` does it explicitly). For production secret
 managers (HashiCorp Vault, AWS Secrets Manager, 1Password), implement the small
 `get`/`set`/`delete` backend interface in `agent_keychain/vault/backends.py` and
 select it the same way — those integrations are intentionally not bundled.
@@ -273,8 +349,29 @@ agent-keychain/
 │   ├── proxy/                 # Process-isolated credential handling
 │   │   ├── isolated_request.py  # Short-lived subprocess for HTTP
 │   │   └── process_pool.py      # Subprocess spawner
-│   ├── hooks/                 # Credential guard hook for Claude Code
-│   │   └── credential-guard.sh
+│   ├── helper/                # Helper mode: the vault in its own OS account
+│   │   ├── daemon.py          # Socket-activated event loop: control socket + gateway
+│   │   ├── service.py         # Operations on vault/registry/audit
+│   │   ├── authz.py           # User peer vs root peer, by effective permission
+│   │   ├── peer.py            # Kernel peer credentials (SO_PEERCRED / LOCAL_PEERCRED)
+│   │   ├── protocol.py        # Length-prefixed JSON frames
+│   │   ├── client.py / proxy.py  # Clients: MCP, CLI, hook; fail-closed mode detection
+│   │   ├── install.py         # Account, dirs, root-owned venv, launchd/systemd units
+│   │   ├── approval.py        # Challenges, statements, approver keys, verification
+│   │   └── migrate.py         # Root coordinator + user exporter
+│   ├── approvers/             # Device-side signers: Secure Enclave (Swift/CryptoKit), software (demo)
+│   ├── custody/               # Split custody: certs/pinning, custodian daemon, release protocol, worker combine
+│   ├── policy.py              # The request gauntlet shared by MCP and helper
+│   ├── gateway/               # Local gateway: surrogate keys for third-party tools
+│   │   ├── server.py          # Loopback listener: auth, policy, relay, accounting
+│   │   ├── worker.py          # Isolated per-request worker that holds the real key
+│   │   ├── dlp_stream.py      # Fingerprint-based streaming redaction (SSE-aware)
+│   │   ├── registry.py        # SQLite: surrogate bindings, budget reservations, alerts
+│   │   ├── profiles.py        # Per-provider defaults, endpoints, price estimates
+│   │   ├── service.py         # launchd / systemd socket activation
+│   │   └── sweep.py           # Find other copies of a registered value
+│   ├── hooks/                 # Credential guard hook for Claude Code (PreToolUse + PostToolUse)
+│   │   └── credential_guard.py
 │   ├── audit/                 # Append-only audit log of credential usage
 │   │   └── audit_log.py       # record / rate-limit counts / anomaly summary
 │   ├── logging/               # Structured logging (secrets never logged)
@@ -308,9 +405,16 @@ Agent Keychain implements defense-in-depth against credential exposure in AI age
 | **Request Scoping** | Per-credential HTTP method + path allowlist | Over-broad use of a credential (least privilege) |
 | **Smuggling Guard** | Scan of outbound URL/body for credentials | Exfiltrating a second secret via an allowed host |
 | **No-Redirect Proxy** | Credential-bearing requests never follow 3xx redirects | An allowed host bouncing the token to another host (urllib copies Authorization on redirect) |
+| **Split Custody** | XOR shares across the helper and a user-owned custodian; per-attempt release after the custodian's own policy and approval checks | Stolen Mac image / helper state, stolen custodian, Mac root without the custodian's cooperation |
+| **Signed Approval** | Helper-issued one-use challenges signed by a Secure Enclave key under biometry; approvals bind to the exact request/change digest | An agent approving its own requests, replaying or swapping an approval, or needing sudo for every widening change |
+| **Helper Account** | Vault, policy, worker, gateway and audit run under a separate OS account; peer-UID-checked socket; widening changes need root | Arbitrary code in the agent's account reaching the vault |
+| **Local Gateway** | Tools get a loopback-only surrogate; an isolated worker injects the real key | A third-party tool (or its dependency) exfiltrating the key it was given |
+| **Spend Budget** | Per-credential daily token / estimated-USD caps, reserved before dispatch | A runaway or malicious tool burning the account |
+| **Streaming DLP** | Fingerprint-based redaction across SSE events | A provider echoing a registered secret back into a tool |
 | **Response DLP** | Redaction of secrets in API responses | Secrets (e.g. freshly issued tokens) leaking back to the agent |
 | **Credential Guard** | Pattern-based redaction | Secrets leaking into LLM context window |
 | **Hook Enforcement** | Path-blocklist + content scan on reads | Agent reading credential files directly |
+| **Output Redaction** | PostToolUse hook rewrites tool output (fingerprints, shapes, entropy heuristic) | A secret reaching the context through any command's output |
 | **Vault Access Guard** | Hook blocks keychain/vault read-out commands | Agent bypassing the proxy to read a secret from the vault |
 | **Emitter Guard** | Hook blocks credential-printing commands (`gh auth token`, ...) and env-var hunting | A benign agent putting a secret into its own context while "checking the setup" |
 | **Self-Protection** | Hook blocks edits to itself, its registration, and `agent-keychain uninstall` | A blocked agent "helpfully" disabling the guard to get unstuck |

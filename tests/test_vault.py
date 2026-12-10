@@ -80,3 +80,61 @@ def test_set_allowed_domains(vault):
     assert vault.set_allowed_domains("test-cred", ["api.example.com"]) is True
     assert vault.get("test-cred").allowed_domains == ["api.example.com"]
     assert vault.set_allowed_domains("does-not-exist", ["x.com"]) is False
+
+# --- fingerprint cache (read by the per-call hook) ----------------------------
+
+def test_fingerprint_cache_is_atomic_private_and_rebuilt(tmp_path, monkeypatch):
+    import json, os, stat
+    from agent_keychain.vault.keychain_vault import KeychainVault, load_fingerprint_cache
+    monkeypatch.setenv("AGENT_KEYCHAIN_BACKEND", "file")
+    monkeypatch.setenv("AGENT_KEYCHAIN_STORE", str(tmp_path / "store.json"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENT_KEYCHAIN_FINGERPRINTS", "fp-relative.json")   # relative override must work
+    cache = tmp_path / "fp-relative.json"
+    cache.write_text("{}")
+    cache.chmod(0o644)
+    v = KeychainVault()
+    v.store("gh", "ghp_" + "F" * 36, "github", allowed_domains=["github.com"])
+    v.store("pw", "two words here!", "imported", allowed_domains=["example.com"])
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o600                     # permissions enforced on existing file
+    fps = load_fingerprint_cache()
+    assert {m for _, _, m in fps} == {"run", "any"} and len(fps) == 2
+    assert "ghp_" not in cache.read_text()                                 # digests only
+    assert not list(tmp_path.glob(".fingerprints.*.tmp"))                  # temp file replaced, not left behind
+    cache.unlink()
+    KeychainVault()                                                        # loading metadata rebuilds a missing cache
+    assert cache.exists() and len(load_fingerprint_cache()) == 2
+
+
+def test_stale_fingerprint_cache_is_rebuilt_on_load(tmp_path, monkeypatch):
+    import json
+    from agent_keychain.vault.keychain_vault import KeychainVault, load_fingerprint_cache
+    monkeypatch.setenv("AGENT_KEYCHAIN_BACKEND", "file")
+    monkeypatch.setenv("AGENT_KEYCHAIN_STORE", str(tmp_path / "store.json"))
+    cache = tmp_path / "fp.json"
+    monkeypatch.setenv("AGENT_KEYCHAIN_FINGERPRINTS", str(cache))
+    v = KeychainVault()
+    v.store("gh", "ghp_" + "S" * 36, "github", allowed_domains=["github.com"])
+    assert v.fingerprint_cache_current()
+    cache.write_text(json.dumps({"fingerprints": [{"sha256": "0" * 64, "len": 40, "mode": "run"}]}))   # stale
+    assert not v.fingerprint_cache_current()
+    KeychainVault()   # loading metadata notices the mismatch and rewrites the cache
+    assert v.fingerprint_cache_current() and len(load_fingerprint_cache()) == 1
+    cache.write_text("not json")
+    KeychainVault()
+    assert v.fingerprint_cache_current()
+
+
+def test_malformed_cache_entries_do_not_break_vault_load(tmp_path, monkeypatch):
+    import json
+    from agent_keychain.vault.keychain_vault import KeychainVault, load_fingerprint_cache
+    monkeypatch.setenv("AGENT_KEYCHAIN_BACKEND", "file")
+    monkeypatch.setenv("AGENT_KEYCHAIN_STORE", str(tmp_path / "store.json"))
+    cache = tmp_path / "fp.json"
+    monkeypatch.setenv("AGENT_KEYCHAIN_FINGERPRINTS", str(cache))
+    v = KeychainVault()
+    v.store("gh", "ghp_" + "V" * 36, "github", allowed_domains=["github.com"])
+    cache.write_text(json.dumps({"fingerprints": [None, 3, {"len": 1}]}))
+    assert load_fingerprint_cache() == []
+    v2 = KeychainVault()          # must not raise; repairs the cache
+    assert v2.cache_repaired and v2.fingerprint_cache_current()

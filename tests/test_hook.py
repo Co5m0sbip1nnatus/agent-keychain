@@ -14,12 +14,11 @@ from pathlib import Path
 
 import pytest
 
-HOOK = Path(__file__).resolve().parent.parent / "agent_keychain" / "hooks" / "credential-guard.sh"
+import sys
 
-pytestmark = pytest.mark.skipif(
-    shutil.which("jq") is None or shutil.which("bash") is None,
-    reason="hook requires bash and jq",
-)
+REPO = Path(__file__).resolve().parent.parent
+HOOK = REPO / "agent_keychain" / "hooks" / "credential_guard.py"
+HOOK_CMD = [sys.executable, "-m", "agent_keychain.hooks.credential_guard"]
 
 BLOCK_EXIT = 2
 
@@ -41,11 +40,23 @@ def run_hook(
         env["HOME"] = home
     if hook_env:
         env.update(hook_env)
-    proc = subprocess.run(
-        ["bash", str(HOOK)], input=payload, capture_output=True, text=True,
-        timeout=20, env=env,
-    )
+    env["PYTHONPATH"] = os.environ.get("AKC_TEST_PYTHONPATH", str(REPO))
+    proc = subprocess.run(HOOK_CMD, input=payload, capture_output=True, text=True, timeout=20, env=env)
     return proc.returncode
+
+
+def run_post(tool_name: str, tool_response, hook_env: dict | None = None, **tool_input):
+    """Run the PostToolUse path; return (exit code, parsed hook JSON or None)."""
+    payload = json.dumps({"hook_event_name": "PostToolUse", "tool_name": tool_name,
+                          "tool_input": tool_input, "tool_response": tool_response})
+    env = dict(os.environ)
+    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["PYTHONPATH"] = os.environ.get("AKC_TEST_PYTHONPATH", str(REPO))
+    if hook_env:
+        env.update(hook_env)
+    proc = subprocess.run(HOOK_CMD, input=payload, capture_output=True, text=True, timeout=20, env=env)
+    out = json.loads(proc.stdout) if proc.stdout.strip() else None
+    return proc.returncode, out
 
 
 def bash(command: str, home: str | None = None, hook_env: dict | None = None) -> int:
@@ -247,7 +258,8 @@ def test_real_env_variants_still_block():
 # "fix" the obstacle by editing the hook, deregistering it, or uninstalling.
 
 def test_edit_to_hook_script_is_blocked():
-    assert run_hook("Edit", file_path="/home/u/.claude/hooks/credential-guard.sh") == BLOCK_EXIT
+    assert run_hook("Edit", file_path="/home/u/.claude/hooks/credential-guard") == BLOCK_EXIT
+    assert run_hook("Edit", file_path="/opt/venv/lib/site-packages/agent_keychain/hooks/credential_guard.py") == BLOCK_EXIT
 
 
 def test_write_to_settings_is_blocked():
@@ -259,8 +271,8 @@ def test_write_to_settings_is_blocked():
     "command",
     [
         "agent-keychain uninstall",
-        "rm ~/.claude/hooks/credential-guard.sh",
-        "sed -i '' 's/exit 2/exit 0/' ~/.claude/hooks/credential-guard.sh",
+        "rm ~/.claude/hooks/credential-guard",
+        "sed -i '' 's/exit 2/exit 0/' ~/.claude/hooks/credential-guard",
         "echo '{}' > ~/.claude/settings.json",
         "python3 -c \"open('/home/u/.claude/settings.json','w').write('{}')\"",
     ],
@@ -271,15 +283,14 @@ def test_tampering_with_the_guard_is_blocked(command):
 
 def test_reading_the_hook_stays_allowed():
     # The hook holds no secrets; inspecting it is legitimate.
-    assert bash("cat ~/.claude/hooks/credential-guard.sh") == 0
+    assert bash("cat ~/.claude/hooks/credential-guard") == 0
 
 
 def test_dev_repo_session_is_exempt():
     """Developing agent-keychain itself must not be blocked by its own guard."""
-    repo_root = str(HOOK.parent.parent.parent)
     assert bash(
-        "sed -i '' 's/x/y/' agent_keychain/hooks/credential-guard.sh",
-        hook_env={"CLAUDE_PROJECT_DIR": repo_root},
+        "sed -i '' 's/x/y/' agent_keychain/hooks/credential_guard.py",
+        hook_env={"CLAUDE_PROJECT_DIR": str(REPO)},
     ) == 0
 
 
@@ -291,3 +302,251 @@ def test_unguard_cannot_be_injected_from_the_command_line():
     """Prefixing the variable onto the command reaches the child process, not
     the hook -- the escape hatch is operator-only by construction."""
     assert bash("AGENT_KEYCHAIN_UNGUARD=1 agent-keychain uninstall") == BLOCK_EXIT
+
+
+# --- Gateway surrogates ------------------------------------------------------
+# A dotenv rewritten by `import --scrub` holds only surrogate keys. The hook
+# must let such a file through — but only when the registry confirms every
+# surrogate; a surrogate-shaped string it did not issue, or a real key with the
+# marker spliced in, is still a secret.
+
+import sys as _sys
+
+
+def _surrogate_env(tmp_path, monkeypatch):
+    db = tmp_path / "gateway.db"
+    monkeypatch.setenv("AGENT_KEYCHAIN_GATEWAY_DB", str(db))
+    from agent_keychain.gateway.registry import Registry
+    registry = Registry(str(db))
+    plaintext, _ = registry.issue("anth", "anthropic", str(tmp_path))
+    registry.close()
+    return plaintext, {"AGENT_KEYCHAIN_GATEWAY_DB": str(db)}
+
+
+def test_registered_surrogate_file_is_readable(tmp_path, monkeypatch):
+    surrogate, env = _surrogate_env(tmp_path, monkeypatch)
+    f = tmp_path / "app.env"
+    f.write_text(f"ANTHROPIC_API_KEY={surrogate}\nANTHROPIC_BASE_URL=http://127.0.0.1:7421\n")
+    assert run_hook("Read", hook_env=env, file_path=str(f)) == 0
+    assert bash(f"cat {f}", hook_env=env) == 0
+
+
+def test_unregistered_surrogate_shape_is_blocked(tmp_path, monkeypatch):
+    _, env = _surrogate_env(tmp_path, monkeypatch)
+    f = tmp_path / "app.env"
+    f.write_text("ANTHROPIC_API_KEY=sk-ant-akc-" + "Q" * 43 + "\n")
+    assert run_hook("Read", hook_env=env, file_path=str(f)) == BLOCK_EXIT
+
+
+def test_marker_spliced_into_real_key_is_blocked(tmp_path, monkeypatch):
+    surrogate, env = _surrogate_env(tmp_path, monkeypatch)
+    f = tmp_path / "app.env"
+    # a real-looking key with "akc-" inserted, plus a genuine surrogate alongside
+    f.write_text(f"A={surrogate}\nB=sk-ant-akc-api03-{'R' * 40}\n")
+    assert run_hook("Read", hook_env=env, file_path=str(f)) == BLOCK_EXIT
+
+
+def test_surrogate_next_to_real_secret_is_blocked(tmp_path, monkeypatch):
+    surrogate, env = _surrogate_env(tmp_path, monkeypatch)
+    f = tmp_path / "app.env"
+    f.write_text(f"A={surrogate}\nGITHUB_TOKEN=ghp_{'T' * 36}\n")
+    assert run_hook("Read", hook_env=env, file_path=str(f)) == BLOCK_EXIT
+
+
+def test_surrogate_check_unavailable_fails_closed(tmp_path, monkeypatch):
+    surrogate, env = _surrogate_env(tmp_path, monkeypatch)
+    # an unopenable registry: the surrogate cannot be confirmed -> treated as a secret
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    env["AGENT_KEYCHAIN_GATEWAY_DB"] = str(blocker / "gateway.db")
+    f = tmp_path / "app.env"
+    f.write_text(f"ANTHROPIC_API_KEY={surrogate}\n")
+    assert run_hook("Read", hook_env=env, file_path=str(f)) == BLOCK_EXIT
+
+
+# --- PostToolUse: tool output is redacted before the model sees it -----------
+# The pre-check cannot see what `grep`, `python -c`, `ps` or a log tail will
+# print; this layer catches the secret in the output itself.
+
+REGISTERED = "sk-ant-api03-" + "RegisteredSecretValue" * 2
+BASH_SHAPE = {"stdout": "", "stderr": "", "interrupted": False, "isImage": False}
+
+
+@pytest.fixture
+def fingerprints(tmp_path):
+    from agent_keychain.vault.keychain_vault import fingerprint
+    sha, length = fingerprint(REGISTERED)
+    cache = tmp_path / "fingerprints.json"
+    cache.write_text(json.dumps({"fingerprints": [{"sha256": sha, "len": length}]}))
+    return {"AGENT_KEYCHAIN_FINGERPRINTS": str(cache), "AGENT_KEYCHAIN_GATEWAY_DB": str(tmp_path / "gw.db")}
+
+
+def test_registered_secret_in_bash_output_is_replaced(fingerprints):
+    resp = dict(BASH_SHAPE, stdout=f"config:\n  key: {REGISTERED}\n  other: 1\n")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command="cat config.yaml")
+    assert rc == 0 and out is not None
+    updated = out["hookSpecificOutput"]["updatedToolOutput"]
+    assert REGISTERED not in updated["stdout"] and "[REDACTED]" in updated["stdout"]
+    assert updated["stderr"] == "" and updated["interrupted"] is False and updated["isImage"] is False  # shape kept
+    assert "redacted" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_key_shaped_secret_in_output_is_replaced_and_alerted(fingerprints):
+    from agent_keychain.gateway.registry import Registry
+    resp = dict(BASH_SHAPE, stdout="GITHUB_TOKEN=ghp_" + "Q" * 36 + "\n")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command="grep TOKEN .bashrc")
+    assert "ghp_" + "Q" * 36 not in json.dumps(out)
+    alerts = Registry(fingerprints["AGENT_KEYCHAIN_GATEWAY_DB"]).pending_alerts()
+    assert any(a["kind"] == "unregistered-secret" and "Bash command run in" in a["message"] for a in alerts)
+    assert not any("ghp_" in a["message"] for a in alerts)         # location only, never the value
+
+
+def test_unknown_format_secret_assignment_is_redacted(fingerprints):
+    value = "Zq9!vX2pL7#mK4wR8sT1uY6nB3cD5eF0"   # high entropy, no known prefix
+    resp = dict(BASH_SHAPE, stdout=f"DB_PASSWORD={value}\nPORT=5432\nsha=deadbeefcafebabe0123456789abcdef\n")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command="cat app.staging")
+    stdout = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+    assert value not in stdout and "PORT=5432" in stdout
+    assert "sha=deadbeefcafebabe0123456789abcdef" in stdout   # bare hashes are not shredded
+
+
+def test_clean_output_passes_untouched(fingerprints):
+    resp = dict(BASH_SHAPE, stdout="total 8\n-rw-r--r-- 1 u u 12 file.txt\n")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command="ls -la")
+    assert rc == 0 and out is None
+
+
+def test_surrogate_in_output_passes(fingerprints):
+    from agent_keychain.gateway.registry import Registry
+    reg = Registry(fingerprints["AGENT_KEYCHAIN_GATEWAY_DB"])
+    surrogate, _ = reg.issue("anth", "anthropic", "/p")
+    reg.close()
+    resp = dict(BASH_SHAPE, stdout=f"ANTHROPIC_API_KEY={surrogate}\n")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command="cat app.env")
+    assert out is None
+
+
+def test_read_and_mcp_responses_are_redacted_in_shape(fingerprints):
+    rc, out = run_post("Read", f"1\tkey = {REGISTERED}\n2\tdone\n", hook_env=fingerprints, file_path="/x/cfg")
+    assert isinstance(out["hookSpecificOutput"]["updatedToolOutput"], str)
+    assert REGISTERED not in out["hookSpecificOutput"]["updatedToolOutput"]
+    rc, out = run_post("mcp__db__query", {"rows": [{"token": REGISTERED, "n": 1}]}, hook_env=fingerprints)
+    updated = out["hookSpecificOutput"]["updatedToolOutput"]
+    assert updated["rows"][0]["token"] == "[REDACTED]" and updated["rows"][0]["n"] == 1
+
+
+# --- Review follow-ups -------------------------------------------------------
+
+def test_package_removal_is_guard_tampering():
+    assert bash("pip uninstall -y agent-keychain") == BLOCK_EXIT
+    assert bash("uv pip uninstall agent_keychain") == BLOCK_EXIT
+    assert bash("rm -rf venv/lib/python3.12/site-packages/agent_keychain") == BLOCK_EXIT
+    assert bash("pip install requests") == 0
+    assert bash("pip uninstall -y requests") == 0
+
+
+def test_secret_past_four_mib_is_still_found(tmp_path):
+    big = tmp_path / "big.log"
+    with open(big, "wb") as f:
+        f.write(b"x" * (4 * 1024 * 1024 + 4096) + b"\ntoken=ghp_" + b"Z" * 36 + b"\n")
+    assert run_hook("Read", file_path=str(big)) == BLOCK_EXIT
+    assert bash(f"tail -n 2 {big}") == BLOCK_EXIT
+
+
+def test_secret_named_json_field_is_redacted_by_name_context(fingerprints):
+    value = "Zq9!vX2pL7#mK4wR8sT1uY6nB3cD5eF0"
+    rc, out = run_post("mcp__cfg__get", {"API_KEY": value, "region": "us-east-1"}, hook_env=fingerprints)
+    updated = out["hookSpecificOutput"]["updatedToolOutput"]
+    assert updated["API_KEY"] == "[REDACTED]" and updated["region"] == "us-east-1"
+
+
+def test_digest_named_fields_are_not_shredded(fingerprints):
+    digest = "a" * 64
+    resp = dict(BASH_SHAPE, stdout=f"API_KEY_SHA256={digest}\nTOKEN_ID=0123456789abcdef0123\n")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command="cat meta")
+    assert out is None
+
+
+def test_registered_passphrase_with_spaces_is_redacted(tmp_path):
+    from agent_keychain.vault.keychain_vault import fingerprint, fingerprint_mode
+    phrase = "correct horse battery staple 2026"
+    sha, length = fingerprint(phrase)
+    cache = tmp_path / "fp.json"
+    cache.write_text(json.dumps({"fingerprints": [{"sha256": sha, "len": length, "mode": fingerprint_mode(phrase)}]}))
+    env = {"AGENT_KEYCHAIN_FINGERPRINTS": str(cache), "AGENT_KEYCHAIN_GATEWAY_DB": str(tmp_path / "gw.db")}
+    resp = dict(BASH_SHAPE, stdout=f"the phrase is: {phrase}\nnext line\n")
+    rc, out = run_post("Bash", resp, hook_env=env, command="cat notes")
+    stdout = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+    assert phrase not in stdout and "[REDACTED]" in stdout and "next line" in stdout
+
+
+def test_oversized_blob_is_redacted_rather_than_passed_unscanned(fingerprints):
+    blob = "A" * 1_700_000   # one unbroken run: more windows than the hook's budget
+    resp = dict(BASH_SHAPE, stdout="prefix " + blob + " suffix")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command="cat blob.b64")
+    stdout = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+    assert blob not in stdout and "unscannable" in stdout and stdout.startswith("prefix ") and stdout.endswith(" suffix")
+
+
+def test_alert_location_never_carries_the_command_secret(fingerprints):
+    from agent_keychain.gateway.registry import Registry
+    leaked = "ghp_" + "L" * 36
+    resp = dict(BASH_SHAPE, stdout=leaked + "\n")
+    rc, out = run_post("Bash", resp, hook_env=fingerprints, command=f"echo '{leaked}'")
+    alerts = Registry(fingerprints["AGENT_KEYCHAIN_GATEWAY_DB"]).pending_alerts()
+    assert alerts and all(leaked not in a["message"] and "ghp_" not in a["message"] for a in alerts)
+    # no command word at all reaches the alert (an unrelated short argument can be a secret too)
+    rc, out = run_post("Bash", dict(BASH_SHAPE, stdout="ghp_" + "M" * 36), hook_env=fingerprints,
+                       command="printf shortSecret12345; cat config")
+    alerts = Registry(fingerprints["AGENT_KEYCHAIN_GATEWAY_DB"]).pending_alerts()
+    assert all("shortSecret12345" not in a["message"] and "printf" not in a["message"] for a in alerts)
+
+
+def test_surrogate_with_glued_suffix_is_not_a_surrogate(tmp_path, monkeypatch, fingerprints):
+    from agent_keychain.gateway.registry import Registry
+    reg = Registry(fingerprints["AGENT_KEYCHAIN_GATEWAY_DB"])
+    surrogate, _ = reg.issue("anth", "anthropic", "/p")
+    reg.close()
+    f = tmp_path / "app.env"
+    f.write_text(f"ANTHROPIC_API_KEY={surrogate}ZZZZZZZZ\n")
+    assert run_hook("Read", hook_env=fingerprints, file_path=str(f)) == BLOCK_EXIT
+    rc, out = run_post("Bash", dict(BASH_SHAPE, stdout=f"k={surrogate}ZZZZZZZZ\n"), hook_env=fingerprints, command="cat x")
+    assert out is not None and surrogate not in out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+
+
+def test_edit_to_installed_package_copy_is_blocked():
+    assert run_hook("Edit", file_path="/opt/venv/lib/python3.12/site-packages/agent_keychain/gateway/dlp_stream.py") == BLOCK_EXIT
+    assert run_hook("Write", file_path="/usr/lib/python3/dist-packages/agent_keychain/__init__.py") == BLOCK_EXIT
+    assert bash("uv tool uninstall agent-keychain") == BLOCK_EXIT
+
+
+def test_credential_used_as_dict_key_is_redacted(fingerprints):
+    rc, out = run_post("mcp__tokens__list", {"ghp_" + "K" * 36: "active", "other": "x"}, hook_env=fingerprints)
+    updated = out["hookSpecificOutput"]["updatedToolOutput"]
+    assert "ghp_" + "K" * 36 not in json.dumps(updated) and updated["other"] == "x"
+
+
+def test_multiline_registered_secret_is_redacted(tmp_path):
+    from agent_keychain.vault.keychain_vault import fingerprint, fingerprint_mode
+    secret = "line one of a secret\nline two of it 2026"
+    sha, length = fingerprint(secret)
+    assert fingerprint_mode(secret) == "multiline"
+    cache = tmp_path / "fp.json"
+    cache.write_text(json.dumps({"fingerprints": [{"sha256": sha, "len": length, "mode": "multiline"}]}))
+    env = {"AGENT_KEYCHAIN_FINGERPRINTS": str(cache), "AGENT_KEYCHAIN_GATEWAY_DB": str(tmp_path / "gw.db")}
+    rc, out = run_post("Bash", dict(BASH_SHAPE, stdout=f"before\n{secret}\nafter\n"), hook_env=env, command="cat f")
+    stdout = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+    assert secret not in stdout and "[REDACTED]" in stdout and "before" in stdout and "after" in stdout
+
+
+def test_issued_surrogate_and_its_extension_in_one_output(fingerprints):
+    """Masking the issued token must not hide the prefix of an extended copy."""
+    from agent_keychain.gateway.registry import Registry
+    reg = Registry(fingerprints["AGENT_KEYCHAIN_GATEWAY_DB"])
+    surrogate, _ = reg.issue("anth", "anthropic", "/p")
+    reg.close()
+    stdout = f"good={surrogate}\nbad={surrogate}ZZZZZZZZ\n"
+    rc, out = run_post("Bash", dict(BASH_SHAPE, stdout=stdout), hook_env=fingerprints, command="cat x")
+    text = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+    assert f"good={surrogate}\n" in text                 # issued token untouched
+    assert surrogate + "ZZZZZZZZ" not in text           # extended copy redacted whole

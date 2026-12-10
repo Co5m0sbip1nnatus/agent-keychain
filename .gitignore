@@ -45,3 +45,6 @@ Thumbs.db
 # Reference materials
 *.pdf
 blackhat_text.txt
+
+# Internal design notes (Claude x Codex meeting records) are not part of the product
+docs/meetings/

@@ -1,0 +1,787 @@
+"""
+The local management UI's server.
+
+A human-facing front end to the same vault and audit log the CLI uses. It is
+bound to 127.0.0.1 and has no login, so three checks stand in for one:
+
+  * a per-launch random token, handed to the browser in the URL fragment and
+    required (as a header) on every API call — another process or web page
+    that merely knows the port cannot call the API;
+  * the Host header must name this listener — a DNS-rebinding page cannot
+    reach it under its own hostname;
+  * a browser-sent Origin must be this listener — no cross-site requests.
+
+Honest limit: in user mode, code already running as you can read the token
+(or simply run the CLI). The token keeps *other origins* out; it does not
+make the UI a boundary against your own account. In helper mode the UI is
+read-only: changes there go through the administrator / approval path.
+
+Secrets flow one way: the browser may send one to be stored; no endpoint
+ever returns one.
+"""
+
+import asyncio
+import calendar
+import hmac
+import os
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from aiohttp import web
+
+from agent_keychain import __version__
+from agent_keychain.audit import audit_log
+from agent_keychain.vault.domain_policy import infer_domains
+
+TOKEN_HEADER = "X-AK-Token"
+DEFAULT_PORT = 7421
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+WEEK_SECONDS = 7 * 24 * 3600
+MAX_EVENTS = 1000
+MAX_REPORTED_EVENTS = 50          # client-reported observations shown next to decided events
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+_MAX_SECRET = 8192
+# The approval endpoints stay usable in helper mode, where everything else is
+# read-only: they grant nothing by themselves. Making a key stricter is open
+# to the owner's account anyway, and everything else they do is carried out by
+# the helper only after it has verified a Touch ID signature.
+_APPROVAL_PATH = re.compile(r"^/api/(keys/[^/]+/approval|approvals/[^/]+/(approve|deny)|touch-id/enable)$")
+_NOT_SET_UP = 428      # "set approval up first": the page does that, then repeats the request
+_LATE_MARGIN = 3       # seconds before the asker's wait ends after which an approval is no longer submitted
+_UI_MODES = {"off": "quiet", "window": "window", "per-request": "per-request"}
+_MODE_RANK = {"quiet": 0, "window": 1, "per-request": 2}
+_TOUCH_ID_OFF = ("Approval is not set up on this Mac yet. Turning this on asks for your administrator "
+                 "password once.")
+
+_touch_lock = threading.Lock()       # one fingerprint prompt at a time
+
+
+_replace_key = threading.Event()   # the next set-up makes a new key instead of keeping the enrolled one
+_rekeyed = False       # an unusable approval key was already replaced once in this run
+
+
+class _UiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+_STATIC = {
+    "/": ("index.html", "text/html"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/app.css": ("app.css", "text/css"),
+}
+
+
+class _StillApplying(Exception):
+    """An approved change the helper has not finished applying (a slow
+    custodian, say). Neither done nor failed: the caller must not claim
+    either."""
+
+
+_PENDING_MESSAGE = "Approved. The helper is still applying it; the list will show the result."
+
+
+def _still_applying() -> web.Response:
+    return web.json_response({"pending": True, "message": _PENDING_MESSAGE}, status=202)
+
+
+@dataclass
+class UiConfig:
+    token: str
+    vault_factory: Callable[[], object]
+    allowed_hosts: set            # {"127.0.0.1:7421", "localhost:7421"}
+    read_only: bool = False
+    read_only_reason: str = ""
+    backend_label: str = ""
+    vault: object = None          # opened on first use, then shared
+    # All audit events, oldest first. None = this process's own audit file;
+    # helper mode supplies a reader that asks the daemon, whose log it is.
+    events_reader: Optional[Callable[[], list]] = None
+    # Helper mode only. ``helper_factory`` returns a client for the daemon;
+    # ``approver_loader`` returns this machine's approver device (Touch ID).
+    # With both, a human can change a key's approval setting and answer
+    # waiting approvals from the app — each such act is a fingerprint.
+    helper_factory: Optional[Callable[[], object]] = None
+    approver_loader: Optional[Callable[[], object]] = None
+    # Performs one helper operation as root after the human has answered the
+    # system's administrator prompt; used once, to enroll this Mac's Touch ID.
+    root_call: Optional[Callable] = None
+
+
+CFG = web.AppKey("cfg", UiConfig)
+
+
+def _err(status: int, message: str) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
+def _event_ts(event: dict) -> Optional[float]:
+    try:
+        return calendar.timegm(time.strptime(event.get("ts", ""), "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, TypeError):
+        return None
+
+
+_events_cache: dict = {"key": None, "events": []}
+
+
+def _local_events() -> list:
+    """Every event in the local audit file, re-parsed only when the file has
+    changed: the page polls, and an append-only log only grows."""
+    path = audit_log.audit_path()
+    try:
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return []
+    if _events_cache["key"] != key:
+        _events_cache["events"] = audit_log.read_events(limit=0)
+        _events_cache["key"] = key
+    return _events_cache["events"]
+
+
+def _all_events(cfg) -> list:
+    return cfg.events_reader() if cfg.events_reader is not None else _local_events()
+
+
+def _caller(event: dict) -> str:
+    """Who an event is attributed to, as one short label: the self-reported
+    actor if there is one, else the process chain the helper observed
+    ("python3.12 < zsh < claude"), plus who reported it when it was not
+    decided by the vault itself. None of this is authenticated."""
+    parts = []
+    if event.get("actor"):
+        parts.append(str(event["actor"])[:80])
+    else:
+        peer = event.get("peer") if isinstance(event.get("peer"), dict) else {}
+        chain = peer.get("chain") if isinstance(peer.get("chain"), list) else []
+        names = [audit_log.process_label(x) for x in chain[:3] if x]
+        if names:
+            parts.append(" < ".join(names))
+    if event.get("observer"):
+        parts.append(f"reported by {str(event['observer'])[:20]}")
+    return "; ".join(parts)
+
+
+def _public_event(event: dict) -> dict:
+    """Only the fields the UI shows; anything else in a log line stays there."""
+    out = {k: event.get(k, "") for k in ("ts", "credential", "host", "method", "decision", "reason")}
+    out["actor"] = _caller(event)
+    out["status"] = event.get("status")
+    return out
+
+
+def _usage(events: list, now: float) -> dict:
+    """Per-credential 7-day counts and last successful use, from the audit log."""
+    usage: dict = {}
+    for e in events:
+        if not audit_log.is_use(e):       # administration and client reports are not use of the key
+            continue
+        ts = _event_ts(e)
+        if ts is None:
+            continue
+        u = usage.setdefault(e.get("credential", ""), {"week": 0, "blocked": 0, "last_used": None})
+        if now - ts <= WEEK_SECONDS:
+            u["week"] += 1
+            if e.get("decision") == audit_log.BLOCKED:
+                u["blocked"] += 1
+        if e.get("decision") == audit_log.ALLOWED and (u["last_used"] is None or ts > u["last_used"]):
+            u["last_used"] = ts
+    return usage
+
+
+def _public_key(entry, usage: dict) -> dict:
+    """A credential as the UI sees it. Never the secret, nor its fingerprint."""
+    u = usage.get(entry.name, {"week": 0, "blocked": 0, "last_used": None})
+    return {
+        "name": entry.name,
+        "service_type": entry.service_type,
+        "auth_type": entry.auth_type,
+        "allowed_domains": list(entry.allowed_domains),
+        "allowed_methods": list(entry.allowed_methods),
+        "allowed_paths": list(entry.allowed_paths),
+        "allowed_commands": list(entry.allowed_commands),
+        "rate_limit_per_min": entry.rate_limit_per_min,
+        "require_approval": bool(entry.require_approval),
+        "approval_mode": _approval_mode(entry),
+        "disabled": bool(getattr(entry, "disabled", False)),
+        "created_at": entry.created_at,
+        "last_rotated_at": entry.last_rotated_at,
+        "week": u["week"],
+        "blocked": u["blocked"],
+        "last_used": u["last_used"],
+    }
+
+
+def _parse_domains(raw) -> Optional[list]:
+    """Validated, lower-cased domain list; None if any item is not a plain
+    hostname. The wildcard is refused: storing a key unrestricted is a loud
+    CLI opt-out (`store --allow-any`), not a text field."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 20:
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            return None
+        d = item.strip().lower().rstrip(".")
+        if not d:
+            continue
+        if not _DOMAIN_RE.match(d):
+            return None
+        if d not in out:
+            out.append(d)
+    return out
+
+
+@web.middleware
+async def _guard(request: web.Request, handler):
+    cfg: UiConfig = request.app[CFG]
+    if request.headers.get("Host", "") not in cfg.allowed_hosts:
+        return _err(403, "bad host")
+    origin = request.headers.get("Origin")
+    if origin is not None and origin not in {f"http://{h}" for h in cfg.allowed_hosts}:
+        return _err(403, "bad origin")
+    if request.path.startswith("/api/"):
+        given = request.headers.get(TOKEN_HEADER, "")
+        if not hmac.compare_digest(given.encode(), cfg.token.encode()):
+            return _err(401, "missing or wrong token")
+        if cfg.read_only and request.method not in ("GET", "HEAD") and not _APPROVAL_PATH.match(request.path):
+            return _err(403, cfg.read_only_reason or "read-only")
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        response = _err(exc.status, exc.reason or "error")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = _CSP
+    return response
+
+
+async def _static(request: web.Request) -> web.Response:
+    name, ctype = _STATIC[request.path]
+    with open(os.path.join(STATIC_DIR, name), "r", encoding="utf-8") as f:
+        return web.Response(text=f.read(), content_type=ctype, charset="utf-8")
+
+
+def _vault(request: web.Request):
+    """One vault per app, opened on first use (a keychain prompt, if any,
+    happens when the human first loads the list — not at server start)."""
+    cfg = request.app[CFG]
+    if cfg.vault is None:
+        cfg.vault = cfg.vault_factory()
+    cfg.vault.reload()
+    return cfg.vault
+
+
+async def _json_body(request: web.Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(reason="body must be JSON")
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(reason="body must be a JSON object")
+    return body
+
+
+def _approval_mode(entry) -> str:
+    """off / window / per-request, as the UI names the helper's modes."""
+    from agent_keychain.helper.approval import approval_mode_for
+    mode = approval_mode_for(entry)
+    return "off" if mode == "quiet" else mode
+
+
+def _touch_id(cfg: UiConfig) -> dict:
+    """Whether a fingerprint can approve things from this app right now."""
+    if cfg.helper_factory is None or cfg.approver_loader is None:
+        return {"supported": False, "enabled": False,
+                "reason": "Touch ID approval needs the separate-account helper (agent-keychain helper plan)."}
+    try:
+        approver = cfg.approver_loader()
+        active = {a["id"] for a in cfg.helper_factory().call("approvers") if not a.get("revoked_at")}
+    except Exception:
+        return {"supported": True, "enabled": False, "reason": "The helper is not answering."}
+    # Only the Secure Enclave device: its signature needs a fingerprint. The
+    # demo software key would sign for anything running in this account.
+    enabled = (approver is not None and getattr(approver, "kind", "") == "secure-enclave"
+               and getattr(approver, "policy", "") == "presence"
+               and bool(getattr(approver, "approver_id", None)) and approver.approver_id in active)
+    return {"supported": True, "enabled": enabled, "reason": "" if enabled else _TOUCH_ID_OFF}
+
+
+def _pending(cfg: UiConfig) -> list:
+    """Approvals waiting for a human, oldest first. The summary is the
+    helper's own description of exactly what would be approved."""
+    if cfg.helper_factory is None:
+        return []
+    try:
+        rows = cfg.helper_factory().call("pending_approvals") or []
+    except Exception:
+        return []
+    return [{"id": str(c.get("id", "")), "kind": str(c.get("kind", "")), "credential": str(c.get("credential", "")),
+             "summary": str(c.get("summary", ""))[:400], "expires_at": c.get("expires_at")} for c in rows[:20]]
+
+
+def _sign_and_approve(cfg: UiConfig, challenge: dict, still_wanted: Optional[Callable[[], bool]] = None) -> None:
+    """Ask for the fingerprint and hand the signature to the helper. The
+    signer shows the statement's own summary in the system prompt and signs
+    exactly those bytes; the helper verifies them against what it stored."""
+    import base64
+    approver = cfg.approver_loader()
+    if approver is None or not getattr(approver, "approver_id", None):
+        raise _UiError(409, _TOUCH_ID_OFF)
+    statement = challenge["statement"].encode("utf-8")
+    with _touch_lock:
+        try:
+            signature = approver.sign(statement, challenge.get("summary", ""))
+        except PermissionError as exc:
+            if "unable to sign" in str(exc) or "load key" in str(exc):
+                # the device refused the key itself; no prompt was ever shown
+                if cfg.root_call is not None and not _rekeyed:
+                    _replace_key.set()               # the set-up that follows makes a new key
+                    raise _UiError(_NOT_SET_UP, "The approval key on this Mac has to be set up again.")
+                raise _UiError(409, "This Mac could not use its approval key, so no prompt was shown. "
+                                    "Nothing was changed.")
+            raise _UiError(403, "Not approved: the Touch ID or password prompt was cancelled or did not match.")
+    # The helper stops waiting for a change before the challenge itself
+    # expires. A signature handed over after that would be accepted and then
+    # apply to nothing; if the request that needed it is gone, do not submit.
+    if still_wanted is not None and not still_wanted():
+        raise _UiError(408, "That took too long and the request was dropped. Nothing was changed; try again.")
+    try:
+        cfg.helper_factory().call("approve", challenge_id=challenge["id"], approver_id=approver.approver_id,
+                                  signature_b64=base64.b64encode(signature).decode(),
+                                  statement_b64=base64.b64encode(statement).decode())
+    except Exception as exc:
+        raise _UiError(409, f"The helper did not accept the approval ({getattr(exc, 'code', 'error')}).")
+
+
+def _approved_change(cfg: UiConfig, op: str, args: dict, before: dict) -> None:
+    """Carry out one policy change that the helper only accepts with a
+    human's signature, and obtain that signature here.
+
+    The helper answers such a request by creating a challenge and waiting.
+    Which challenge to sign is decided by content, never by arrival: only the
+    one whose digest equals the digest of *this* change on *this* state is
+    signed. Something else in the account asking for a different change at the
+    same moment gets no signature from this click."""
+    from agent_keychain.helper import approval as A
+    state = _touch_id(cfg)
+    if not state["enabled"]:
+        raise _UiError(_NOT_SET_UP, state["reason"])
+    expected = A.digest(A.change_descriptor(op, args, before))
+    outcome: dict = {}
+
+    def call() -> None:
+        try:
+            outcome["result"] = cfg.helper_factory().call(op, **args)
+        except Exception as exc:
+            outcome["error"] = exc
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+
+    helper = cfg.helper_factory()
+    challenge = None
+    deadline = time.monotonic() + 10
+    while challenge is None and worker.is_alive() and time.monotonic() < deadline:
+        for c in helper.call("pending_approvals") or []:
+            try:
+                if c.get("kind") == "policy_change" and A.statement_of(c).digest == expected:
+                    challenge = c
+                    break
+            except Exception:
+                continue
+        if challenge is None:
+            time.sleep(0.15)
+    if challenge is None:
+        worker.join(2)
+        if "result" in outcome:
+            return                                   # the helper applied it without asking
+        code = getattr(outcome.get("error"), "code", "")
+        raise _UiError(409, "The helper did not offer this change for approval"
+                            + (f" ({code})." if code else "."))
+    try:
+        _sign_and_approve(cfg, challenge, still_wanted=worker.is_alive)
+    except _UiError:
+        try:
+            helper.call("deny", challenge_id=challenge["id"])      # release the waiting request, void the challenge
+        except Exception:
+            pass
+        worker.join(5)
+        raise
+    worker.join(20)
+    if worker.is_alive():
+        # approved and still running (a slow custodian, say): the outcome is not known yet, not a failure
+        raise _StillApplying()
+    if "error" in outcome:
+        raise _UiError(409, "Approved, but the helper did not apply the change. Try again.")
+
+
+async def api_state(request: web.Request) -> web.Response:
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        return {"version": __version__, "backend": cfg.backend_label,
+                "read_only": cfg.read_only, "read_only_reason": cfg.read_only_reason,
+                "touch_id": _touch_id(cfg), "pending": _pending(cfg)}
+    return web.json_response(await asyncio.to_thread(work))
+
+
+async def api_touch_id_enable(request: web.Request) -> web.Response:
+    """Make this Mac's fingerprint an approver: create the Secure Enclave key
+    if there is none, then enroll it with the helper. The enrollment is the
+    helper's root-only operation; macOS asks the human for the administrator
+    password, and only then does it happen."""
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        if cfg.helper_factory is None or cfg.root_call is None:
+            raise _UiError(409, _touch_id(cfg)["reason"])
+        from agent_keychain.approvers import touch_id
+        with _touch_lock:
+            try:
+                global _rekeyed
+                replace = _replace_key.is_set()
+                touch_id.enable(cfg.helper_factory(), cfg.root_call, replace=replace)
+                if replace:
+                    # only now: a cancelled administrator dialog leaves the
+                    # request standing, so the next try offers set-up again.
+                    # A key replaced once is not replaced again in this run:
+                    # never loop on the administrator dialog.
+                    _replace_key.clear()
+                    _rekeyed = True
+            except touch_id.SetupError as exc:
+                raise _UiError(409, str(exc))
+        return _touch_id(cfg)
+    try:
+        state = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    return web.json_response({"touch_id": state})
+
+
+async def api_set_approval(request: web.Request) -> web.Response:
+    """Per key: whether using it needs a fingerprint (each request, or once
+    per window). Stricter takes effect at once; looser is itself a change
+    that needs the fingerprint."""
+    cfg: UiConfig = request.app[CFG]
+    body = await _json_body(request)
+    target = _UI_MODES.get(body.get("mode")) if isinstance(body.get("mode"), str) else None
+    if target is None:
+        return _err(400, "mode must be off, window or per-request")
+    name = request.match_info["name"]
+
+    def work():
+        state = _touch_id(cfg)
+        if not state["enabled"]:
+            raise _UiError(_NOT_SET_UP, state["reason"])
+        from agent_keychain.helper.approval import approval_mode_for
+        from types import SimpleNamespace
+        helper = cfg.helper_factory()
+        before = helper.call("get", name=name)
+        if not isinstance(before, dict):
+            raise _UiError(404, "no such key")
+        current = approval_mode_for(SimpleNamespace(**before))
+        if target != current:
+            args = {"name": name, "mode": target}
+            if _MODE_RANK[target] > _MODE_RANK[current]:
+                helper.call("set_approval_mode", **args)
+            else:
+                _approved_change(cfg, "set_approval_mode", args, before)
+        vault = _vault(request)
+        return _public_key(vault.get(name), _usage(_all_events(cfg), time.time()))
+    try:
+        key = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    return web.json_response({"key": key})
+
+
+async def api_decide(request: web.Request) -> web.Response:
+    """Approve (with a fingerprint) or deny one waiting approval."""
+    cfg: UiConfig = request.app[CFG]
+    challenge_id = request.match_info["id"]
+    approve = request.match_info["decision"] == "approve"
+
+    def work():
+        if cfg.helper_factory is None:
+            raise _UiError(409, _TOUCH_ID_OFF)
+        helper = cfg.helper_factory()
+        if not approve:
+            helper.call("deny", challenge_id=challenge_id)
+            return "denied"
+        if not _touch_id(cfg)["enabled"]:
+            raise _UiError(409, _TOUCH_ID_OFF)
+        challenge = next((c for c in helper.call("pending_approvals") or [] if c.get("id") == challenge_id), None)
+        if challenge is None:
+            raise _UiError(404, "That approval is no longer waiting.")
+        # The request that asked stops waiting before the challenge itself
+        # expires. An approval arriving after that would open a window (or
+        # sit approved) for nothing that is still asking: only approve while
+        # the asker can still be there, and check again once the prompt is answered.
+        from agent_keychain.helper.service import APPROVAL_WAIT
+        created = challenge.get("created_at")
+        deadline = (float(created) if isinstance(created, (int, float)) else time.time()) + APPROVAL_WAIT - _LATE_MARGIN
+
+        def in_time() -> bool:
+            return time.time() < deadline
+        if not in_time():
+            raise _UiError(408, "That request stopped waiting. Nothing was approved; it can be asked again.")
+        _sign_and_approve(cfg, challenge, still_wanted=in_time)
+        return "approved"
+    try:
+        status = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    return web.json_response({"id": challenge_id, "status": status})
+
+
+async def api_keys(request: web.Request) -> web.Response:
+    def work():
+        entries = _vault(request).list_credentials()
+        usage = _usage(_all_events(request.app[CFG]), time.time())
+        return sorted((_public_key(e, usage) for e in entries), key=lambda k: k["name"].lower())
+    return web.json_response({"keys": await asyncio.to_thread(work)})
+
+
+async def api_add_key(request: web.Request) -> web.Response:
+    body = await _json_body(request)
+    name = body.get("name")
+    service_type = body.get("service_type")
+    secret = body.get("secret")
+    if not isinstance(name, str) or not _NAME_RE.match(name):
+        return _err(400, "Name: letters, digits, dot, dash or underscore, up to 64 characters.")
+    if not isinstance(service_type, str) or not _TYPE_RE.match(service_type.strip().lower()):
+        return _err(400, "Service: a short lower-case name such as github or openai.")
+    service_type = service_type.strip().lower()
+    if not isinstance(secret, str) or not secret or len(secret) > _MAX_SECRET or secret != secret.strip():
+        return _err(400, "Secret: required, with no leading or trailing spaces.")
+    domains = _parse_domains(body.get("allowed_domains"))
+    if domains is None:
+        return _err(400, "Allowed domain: plain host names only, such as api.github.com.")
+    if not domains:
+        domains = infer_domains(service_type)
+    if not domains:
+        return _err(400, f"No default domain is known for '{service_type}'. Enter the domain this key may be sent to.")
+
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        vault = _vault(request)
+        if cfg.helper_factory is not None:
+            # Helper mode: registering a key is the helper's to do, and it does
+            # it only for a human. The secret goes to the helper with the
+            # request; what the human is shown and signs names the key, its
+            # service and its domains, never the value.
+            if vault.get(name) is not None:
+                return None
+            _approved_change(cfg, "store", {"name": name, "secret": secret, "service_type": service_type,
+                                            "allowed_domains": domains}, None)
+            vault.reload()
+            return _public_key(vault.get(name), {})
+        with vault.locked():
+            vault.reload()
+            if vault.get(name) is not None:
+                return None
+            vault.store(name, secret, service_type, allowed_domains=domains)
+        return _public_key(vault.get(name), {})
+    try:
+        created = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    if created is None:
+        return _err(409, f"A key named '{name}' already exists.")
+    return web.json_response({"key": created}, status=201)
+
+
+async def api_set_disabled(request: web.Request) -> web.Response:
+    body = await _json_body(request)
+    disabled = body.get("disabled")
+    if not isinstance(disabled, bool):
+        return _err(400, "disabled must be true or false")
+    name = request.match_info["name"]
+
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        vault = _vault(request)
+        if cfg.helper_factory is not None and not disabled:
+            # switching a key back on gives access back: a human approves it
+            before = cfg.helper_factory().call("get", name=name)
+            if not isinstance(before, dict):
+                return None
+            if before.get("disabled"):
+                _approved_change(cfg, "set_disabled", {"name": name, "disabled": False}, before)
+            vault.reload()
+        elif not vault.set_disabled(name, disabled):       # off: immediate, in either mode
+            return None
+        return _public_key(vault.get(name), _usage(_all_events(cfg), time.time()))
+    try:
+        key = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    if key is None:
+        return _err(404, "no such key")
+    return web.json_response({"key": key})
+
+
+async def api_delete_key(request: web.Request) -> web.Response:
+    name = request.match_info["name"]
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        if cfg.helper_factory is not None:
+            before = cfg.helper_factory().call("get", name=name)
+            if not isinstance(before, dict):
+                return False
+            _approved_change(cfg, "delete", {"name": name}, before)
+            return True
+        return _vault(request).delete(name)
+    try:
+        deleted = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    if not deleted:
+        return _err(404, "no such key")
+    return web.json_response({"deleted": name})
+
+
+async def api_events(request: web.Request) -> web.Response:
+    credential = request.query.get("credential") or None
+    blocked_only = request.query.get("blocked") == "1"
+    try:
+        limit = max(1, min(MAX_EVENTS, int(request.query.get("limit", "200"))))
+    except ValueError:
+        return _err(400, "limit must be a number")
+
+    def work():
+        scoped = [e for e in _all_events(request.app[CFG])
+                  if credential is None or e.get("credential") == credential]
+        now = time.time()
+        week = [e for e in scoped if audit_log.is_use(e) and (_event_ts(e) or 0) >= now - WEEK_SECONDS]
+        summary = {
+            "week": len(week),
+            "blocked": sum(1 for e in week if e.get("decision") == audit_log.BLOCKED),
+            "hosts": len({e.get("host", "") for e in week if e.get("host")}),
+            "callers": len({_caller(e) for e in week if _caller(e)}),
+        }
+        shown = [e for e in scoped if not blocked_only or e.get("decision") == audit_log.BLOCKED]
+        # client-reported observations get their own, smaller share of the
+        # list so that a burst of them cannot push decided events out of it
+        decided = [e for e in shown if not e.get("reported")][-limit:]
+        reports = [e for e in shown if e.get("reported")][-MAX_REPORTED_EVENTS:]
+        merged = sorted(decided + reports, key=lambda e: _event_ts(e) or 0)
+        return {"summary": summary, "events": [_public_event(e) for e in reversed(merged)]}
+    return web.json_response(await asyncio.to_thread(work))
+
+
+def create_app(cfg: UiConfig) -> web.Application:
+    app = web.Application(middlewares=[_guard], client_max_size=64 * 1024)
+    app[CFG] = cfg
+    for path in _STATIC:
+        app.router.add_get(path, _static)
+    app.router.add_get("/api/state", api_state)
+    app.router.add_get("/api/keys", api_keys)
+    app.router.add_post("/api/keys", api_add_key)
+    app.router.add_put("/api/keys/{name}/disabled", api_set_disabled)
+    app.router.add_put("/api/keys/{name}/approval", api_set_approval)
+    app.router.add_post("/api/touch-id/enable", api_touch_id_enable)
+    app.router.add_post("/api/approvals/{id}/{decision:approve|deny}", api_decide)
+    app.router.add_delete("/api/keys/{name}", api_delete_key)
+    app.router.add_get("/api/events", api_events)
+    return app
+
+
+def _default_config(port: int) -> UiConfig:
+    from agent_keychain.helper import client as helper_client
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    token = secrets.token_urlsafe(32)
+    if helper_client.helper_mode():
+        from agent_keychain.helper.proxy import VaultProxy
+        from agent_keychain.approvers import touch_id
+        return UiConfig(
+            helper_factory=helper_client.HelperClient.from_config,
+            # found from the helper's approver list and the root-owned key directory, never from a file here
+            approver_loader=lambda: touch_id.device(helper_client.HelperClient.from_config()),
+            root_call=touch_id.gui_root_call,
+            events_reader=lambda: helper_client.HelperClient.from_config().call("audit", limit=0),
+            token=token, allowed_hosts=hosts, backend_label="Helper account",
+            vault_factory=lambda: VaultProxy(helper_client.HelperClient.from_config()))
+    from agent_keychain.vault.keychain_vault import KeychainVault
+    kind = os.environ.get("AGENT_KEYCHAIN_BACKEND", "keyring").lower()
+    label = "File store" if kind == "file" else "OS keychain"
+    return UiConfig(token=token, allowed_hosts=hosts, backend_label=label, vault_factory=KeychainVault)
+
+
+async def _serve(cfg: UiConfig, port: int, on_ready: Callable[[str], None]) -> None:
+    runner = web.AppRunner(create_app(cfg), access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", port).start()   # loopback only, never 0.0.0.0
+        on_ready(f"http://127.0.0.1:{port}/#t={cfg.token}")
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+def run(port: int = DEFAULT_PORT, open_browser: bool = True) -> int:
+    """Serve the UI until interrupted. Returns a process exit code."""
+    if not 1 <= port <= 65535:
+        # Port 0 would bind an OS-chosen port the printed URL and the Host
+        # check know nothing about.
+        print("Error: --port must be between 1 and 65535.")
+        return 2
+    cfg = _default_config(port)
+
+    def ready(url: str) -> None:
+        print(f"Agent Keychain UI on http://127.0.0.1:{port}/ (this machine only). Ctrl-C to stop.", flush=True)
+        if open_browser:
+            import webbrowser
+            webbrowser.open(url)
+        else:
+            print(f"Open: {url}", flush=True)
+
+    try:
+        asyncio.run(_serve(cfg, port, ready))
+    except OSError as exc:
+        print(f"Error: could not listen on 127.0.0.1:{port} ({exc.strerror or exc}). Try --port.")
+        return 1
+    except KeyboardInterrupt:
+        pass
+    return 0

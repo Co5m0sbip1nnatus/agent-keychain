@@ -188,6 +188,10 @@ def main() -> None:
     vault = KeychainVault()
     entry = vault.get(credential_name)
     if entry is not None:
+        if getattr(entry, "disabled", False):
+            sys.stdout.write(json.dumps({"success": False,
+                                         "error": f"Credential '{credential_name}' is disabled."}))
+            sys.exit(1)
         host = extract_host(url)
         if not host_allowed(host, entry.allowed_domains):
             result = {
@@ -213,7 +217,51 @@ def main() -> None:
             sys.exit(1)
 
     # --- Retrieve credential ---
+    # An approval was given for a specific credential version: refuse to use a
+    # secret that was rotated or re-policed after the human saw the request.
+    expected_version = params.get("expected_version")
+    approved_entry = None
+    if expected_version is not None:
+        approved_entry = vault.get(credential_name)
+        if approved_entry is None or int(getattr(approved_entry, "version", 1) or 1) != int(expected_version):
+            sys.stdout.write(json.dumps({"success": False,
+                                         "error": "credential changed after approval; not sent (ask again)"}))
+            sys.exit(1)
+
     secure_secret = vault.retrieve(credential_name)
+
+    # --- Split custody: the stored value is k1; k2 comes from the custodian
+    # for this one attempt, after its own policy and approval checks. ---
+    entry_for_split = vault.get(credential_name)
+    if entry_for_split is not None and entry_for_split.split_custodian:
+        from agent_keychain.custody.combine import combine_for_request
+        try:
+            with secure_secret as ss:      # the share is scrubbed when this block exits
+                secure_secret = combine_for_request(entry_for_split, ss.value, method, url, {},
+                                                    (body or "").encode("utf-8"), params.get("approval"))
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"success": False, "error": f"custodian did not release the share: {exc}"}))
+            sys.exit(1)
+
+    if approved_entry is not None and secure_secret is not None:
+        # The secret must belong to the approved metadata version: re-read the
+        # metadata and compare the value's fingerprint (the whole value — for a
+        # split credential, the reassembled one) with the metadata of the
+        # approved version. The value checked here is the value sent below.
+        from agent_keychain.vault.keychain_vault import fingerprint as _fp
+        from agent_keychain.vault.secure_string import SecureString
+        vault.reload()
+        after = vault.get(credential_name)
+        with secure_secret as ss:
+            value = ss.value
+            sha, length = _fp(value)
+            ok = (after is not None and int(after.version) == int(expected_version)
+                  and approved_entry.secret_sha256 in (None, sha) and (sha, length) == (after.secret_sha256, after.secret_len))
+            secure_secret = SecureString(value) if ok else None
+        if not ok:
+            sys.stdout.write(json.dumps({"success": False,
+                                         "error": "credential changed after approval; not sent (ask again)"}))
+            sys.exit(1)
 
     if secure_secret is None:
         result = {

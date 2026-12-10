@@ -3,6 +3,13 @@ import pytest
 from agent_keychain.vault.secure_string import secure_zero, SecureString
 
 
+def fresh(text: str) -> str:
+    """A new str object with the same text. Scrubbing a literal would zero the
+    interned constant for the whole process: "secret" would stop matching
+    every dict key and keyword spelled the same way in later tests."""
+    return "".join(list(text))
+
+
 class TestSecureZero:
     """Tests for the secure_zero function."""
 
@@ -31,12 +38,12 @@ class TestSecureString:
 
     def test_context_manager_provides_value(self):
         """Value should be accessible inside the context manager."""
-        with SecureString("my-secret") as ss:
+        with SecureString(fresh("my-secret")) as ss:
             assert ss.value == "my-secret"
 
     def test_scrubbed_after_exit(self):
         """Value should be None after exiting the context manager."""
-        ss = SecureString("my-secret")
+        ss = SecureString(fresh("my-secret"))
         with ss:
             pass
         assert ss.value is None
@@ -44,23 +51,23 @@ class TestSecureString:
 
     def test_str_before_and_after_scrub(self):
         """str() should return the value before scrub and '<scrubbed>' after."""
-        ss = SecureString("my-secret")
+        ss = SecureString(fresh("my-secret"))
         assert str(ss) == "my-secret"
         ss.scrub()
         assert str(ss) == "<scrubbed>"
 
     def test_repr_hides_value(self):
         """repr should never reveal the secret."""
-        ss = SecureString("my-secret")
+        ss = SecureString(fresh("my-secret"))
         assert "my-secret" not in repr(ss)
         assert "***" in repr(ss)
 
     def test_bool_true_when_active(self):
-        ss = SecureString("something")
+        ss = SecureString(fresh("something"))
         assert bool(ss) is True
 
     def test_bool_false_after_scrub(self):
-        ss = SecureString("something")
+        ss = SecureString(fresh("something"))
         ss.scrub()
         assert bool(ss) is False
 
@@ -69,25 +76,25 @@ class TestSecureString:
         assert bool(ss) is False
 
     def test_equality_with_string(self):
-        ss = SecureString("abc")
+        ss = SecureString(fresh("abc"))
         assert ss == "abc"
         assert ss != "xyz"
 
     def test_equality_with_secure_string(self):
-        a = SecureString("abc")
-        b = SecureString("abc")
+        a = SecureString(fresh("abc"))
+        b = SecureString(fresh("abc"))
         assert a == b
 
     def test_double_scrub_is_safe(self):
         """Calling scrub() twice should not raise."""
-        ss = SecureString("secret")
+        ss = SecureString(fresh("secret"))
         ss.scrub()
         ss.scrub()
         assert ss.is_scrubbed
 
     def test_enter_after_scrub_raises(self):
         """Using context manager after scrub should raise RuntimeError."""
-        ss = SecureString("secret")
+        ss = SecureString(fresh("secret"))
         ss.scrub()
         with pytest.raises(RuntimeError):
             with ss:
@@ -101,7 +108,7 @@ class TestSecureString:
 
     def test_context_manager_scrubs_on_exception(self):
         """Secret should be scrubbed even if an exception occurs inside the block."""
-        ss = SecureString("secret")
+        ss = SecureString(fresh("secret"))
         with pytest.raises(ValueError):
             with ss:
                 raise ValueError("boom")
