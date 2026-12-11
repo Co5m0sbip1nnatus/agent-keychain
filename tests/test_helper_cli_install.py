@@ -81,7 +81,16 @@ def test_install_refuses_without_root(monkeypatch):
     assert log is None
 
 
-def test_migration_coordinator_with_fake_exporter(daemon, tmp_path):
+@pytest.fixture
+def owner_account(monkeypatch):
+    """The test helper's owner is a fixed uid that need not exist on the
+    machine running the tests: give it the current account's record."""
+    from agent_keychain.helper import migrate
+    me = migrate.pwd.getpwuid(os.getuid())
+    monkeypatch.setattr(migrate.pwd, "getpwuid", lambda uid: me)
+
+
+def test_migration_coordinator_with_fake_exporter(daemon, tmp_path, owner_account):
     from agent_keychain.helper.migrate import run_migration
     exporter = tmp_path / "exporter.py"
     records = [
@@ -99,7 +108,7 @@ def test_migration_coordinator_with_fake_exporter(daemon, tmp_path):
         "    print(json.dumps({'deleted': 2})); sys.exit(0)\n"
         "for r in records: print(json.dumps(r))\n")
     rc = run_migration(delete_source=True, client=daemon.client(as_root=True),
-                       exporter_cmd=[sys.executable, str(exporter)], uid=os.getuid())
+                       exporter_cmd=[sys.executable, str(exporter)], uid=OWNER)
     assert rc == 0
     names = {c["name"]: c for c in daemon.client().call("list")}
     assert set(names) == {"gh", "oai"}                       # exec credential left behind
@@ -182,7 +191,7 @@ def test_hook_withholds_output_when_helper_is_down(tmp_path, monkeypatch):
     assert "WARNING" in out["hookSpecificOutput"]["additionalContext"]
 
 
-def test_migration_refuses_foreign_owner_and_keeps_expiry(daemon, tmp_path):
+def test_migration_refuses_foreign_owner_and_keeps_expiry(daemon, tmp_path, owner_account):
     import time
     from agent_keychain.helper.migrate import run_migration
     exporter = tmp_path / "exp.py"

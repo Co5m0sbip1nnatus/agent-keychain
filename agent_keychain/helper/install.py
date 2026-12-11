@@ -32,6 +32,7 @@ import functools
 import re
 import os
 import plistlib
+import stat
 import pwd
 import grp
 import shutil
@@ -255,13 +256,23 @@ def path_exposure(path: str) -> Optional[str]:
         node = start
         while node and node != "/":
             try:
-                stats = (os.lstat(node), os.stat(node))
+                link, target = os.lstat(node), os.stat(node)
             except OSError:
                 return node
-            if any(_modifiable(st) for st in stats) or _acl_grants_write(node):
+            if _entry_exposed(link, target) or _acl_grants_write(node):
                 return node
             node = os.path.dirname(node)
     return None
+
+
+def _entry_exposed(link: os.stat_result, target: os.stat_result) -> bool:
+    """One name on the path: ``link`` is the entry itself, ``target`` what it
+    leads to. A link's own mode bits say nothing (Linux shows every link as
+    rwxrwxrwx) and a link cannot be edited, only replaced, which takes write
+    access to its folder: that is checked on the way up. What a link does
+    carry is an owner, who may replace it in a sticky folder."""
+    link_exposed = link.st_uid != 0 if stat.S_ISLNK(link.st_mode) else _modifiable(link)
+    return link_exposed or _modifiable(target)
 
 
 def _modifiable(st: os.stat_result) -> bool:

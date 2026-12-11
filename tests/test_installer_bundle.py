@@ -119,6 +119,20 @@ def test_installer_stops_on_unknown_options_before_downloading(tmp_path):
     assert done.returncode == 1 and "unknown option" in done.stderr
 
 
+def test_a_root_owned_link_is_judged_by_its_owner_and_target_not_its_mode_bits():
+    """Linux reports every symbolic link as rwxrwxrwx; that alone must not
+    make /usr/bin/true (a link on some distributions) look changeable."""
+    from types import SimpleNamespace as NS
+    root_link = NS(st_uid=0, st_gid=0, st_mode=0o120777)
+    user_link = NS(st_uid=1000, st_gid=0, st_mode=0o120777)
+    root_file = NS(st_uid=0, st_gid=0, st_mode=0o100755)
+    open_file = NS(st_uid=0, st_gid=0, st_mode=0o100757)
+    assert not hinst._entry_exposed(root_link, root_file)
+    assert hinst._entry_exposed(user_link, root_file)       # its owner can replace it
+    assert hinst._entry_exposed(root_link, open_file)       # what it leads to can be changed
+    assert hinst._entry_exposed(open_file, open_file)       # an ordinary file is still judged by its bits
+
+
 def test_signer_from_a_place_the_user_can_change_is_refused(tmp_path, monkeypatch):
     """The signer is believed afterwards and is not hash-checked like the
     wheels, so a real install takes it only from where root alone can write."""
