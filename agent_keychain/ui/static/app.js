@@ -592,9 +592,15 @@
     return h('div', { class: 'strip' }, svg);
   }
 
+  // Allowed, but the request itself did not succeed. Not a colour: the vault
+  // did its part; this says what happened afterwards.
+  function failedLine(e) {
+    if (!e.failed) { return ''; }
+    return e.failure === 'refused' ? 'Destination answered HTTP ' + e.status : 'Request did not complete';
+  }
   function monRow(e, inner) {
     var on = state.mon.sel === e.id, cls = e.result === 'blocked' ? ' bad' : e.result === 'unknown' ? ' unk' : '';
-    var right = e.result === 'blocked' ? reasonOf(e).label : e.result === 'unknown' ? 'The key may have been sent' : '';
+    var right = e.result === 'blocked' ? reasonOf(e).label : e.result === 'unknown' ? 'The key may have been sent' : failedLine(e);
     return h('button', { class: 'mrow' + (on ? ' on' : '') + (inner ? ' inner' : ''), type: 'button', 'aria-pressed': on ? 'true' : 'false',
       onclick: function () { state.mon.sel = on ? null : e.id; state.mon.tech = false; render(); } },
       h('span', { class: 't', text: clock(e.ts) }),
@@ -724,6 +730,8 @@
     for (i = 0; i < state.keys.length; i++) { if (state.keys[i].name === e.key) { key = state.keys[i]; } }
     if (e.result === 'blocked') { title = 'Blocked by vault'; lead = reasonOf(e).text; cls = ' bad'; }
     else if (e.result === 'unknown') { title = 'Outcome not recorded'; lead = 'The vault recorded that the key was about to be sent, but no final result was saved. The key may have been sent.'; cls = ' unk'; }
+    else if (e.failure === 'refused') { title = 'Allowed, but the destination refused'; lead = 'The request passed this key’s rules and the key was sent. The destination answered with an error: HTTP ' + e.status + '.'; }
+    else if (e.failed) { title = 'Allowed, but the request failed'; lead = 'The request passed this key’s rules, but it did not complete.'; }
     else { title = 'Allowed by vault'; lead = 'The request passed this key’s rules and the key was attached.' + (e.status != null ? ' The destination answered HTTP ' + e.status + '.' : ''); }
     var t = e.tech || { chain: [] };
     function kv2(label, value, mono) { return value ? [h('span', { text: label }), h('span', { class: mono ? 'mono wrap' : 'wrap', text: value })] : []; }
@@ -739,7 +747,8 @@
       h('div', {},
         h('div', { class: 'mpanel-head' }, h('h2', { class: cls.trim() || null, text: title }),
           h('button', { class: 'icon-btn', 'aria-label': 'Close details', text: '×', onclick: function () { m.sel = null; render(); } })),
-        h('div', { class: 'muted lead', text: lead })),
+        h('div', { class: 'muted lead', text: lead }),
+        e.failure === 'incomplete' && e.reason ? h('div', { class: 'mono wrap lab under', text: e.reason }) : null),
       h('div', {}, h('div', { class: 'lab', text: 'Reason given by agent' }),
         e.purpose_state === 'given' ? h('div', { class: 'say', text: e.purpose })
           : h('div', { class: 'muted', text: e.purpose_state === 'gateway' ? 'The gateway does not provide an agent reason.' : 'No reason supplied by agent.' }),

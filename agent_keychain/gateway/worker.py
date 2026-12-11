@@ -39,6 +39,7 @@ _project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 sys.path.insert(0, _project_root)
 
 from agent_keychain.vault.keychain_vault import KeychainVault  # noqa: E402
+from agent_keychain.proxy.tls import outbound_context  # noqa: E402
 
 CHUNK = 64 * 1024
 
@@ -49,13 +50,7 @@ def _frame(obj: dict) -> bytes:
 
 
 def _ssl_context() -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    extra = os.environ.get("AGENT_KEYCHAIN_CA_BUNDLE")
-    if extra:
-        ctx.load_verify_locations(cafile=extra)
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    return ctx
+    return outbound_context()
 
 
 def _auth_value(scheme, secret: str) -> str:

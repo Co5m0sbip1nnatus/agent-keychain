@@ -41,6 +41,7 @@ dependencies = [
     "rich>=13.0.0",
     "aiohttp>=3.11,<4",
     "cryptography>=42",
+    "truststore>=0.10",
 ]
 
 [project.urls]

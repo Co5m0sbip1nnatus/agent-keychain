@@ -31,6 +31,7 @@ from agent_keychain.vault.keychain_vault import KeychainVault
 from agent_keychain.vault.domain_policy import host_allowed, extract_host
 from agent_keychain.vault.request_scope import method_allowed, path_allowed, extract_path
 from agent_keychain.guard.credential_guard import scrub_response
+from agent_keychain.proxy.tls import outbound_context
 
 
 def _build_auth_header(auth_type: str, secret: str) -> tuple[str, str]:
@@ -60,7 +61,11 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_opener = urllib.request.build_opener(_NoRedirectHandler())
+def _opener() -> urllib.request.OpenerDirector:
+    """Built per request: the process is short-lived, and the trust settings
+    are read when the request is made rather than when the module loads."""
+    return urllib.request.build_opener(
+        _NoRedirectHandler(), urllib.request.HTTPSHandler(context=outbound_context()))
 
 
 def _redirect_target_host(headers, secret: str) -> str:
@@ -92,7 +97,7 @@ def _perform_request(url: str, method: str, body: str, header_name: str, header_
         if data:
             req.add_header("Content-Type", "application/json")
 
-        with _opener.open(req, timeout=15) as resp:
+        with _opener().open(req, timeout=15) as resp:
             resp_body = resp.read().decode("utf-8", errors="replace")
 
             # Outbound DLP: scrub the injected credential (echo-back) AND

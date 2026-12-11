@@ -145,6 +145,14 @@ def public(event: dict, eid: str) -> dict:
            "status": event.get("status") if isinstance(event.get("status"), int) else None}
     if k == "request":
         out["result"] = result(event)
+        # Allowed is the vault's decision, not the request's fate: it may still
+        # have failed on the way (no connection) or at the destination (an error).
+        # "refused": the destination answered with an error status. "incomplete":
+        # anything else, such as no connection or a response cut off part-way
+        # (which can carry a 200).
+        failed = out["result"] == "allowed" and event.get("success") is False
+        out["failed"] = failed
+        out["failure"] = ("refused" if (out["status"] or 0) >= 400 else "incomplete") if failed else ""
         purpose = str(event.get("purpose") or "")[:200]
         out["purpose"] = purpose
         out["purpose_state"] = "given" if purpose else ("gateway" if _via_gateway(event) else "none")

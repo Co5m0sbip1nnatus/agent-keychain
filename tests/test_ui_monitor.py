@@ -148,3 +148,20 @@ def test_no_more_is_offered_at_the_cap_and_a_partial_log_is_called_partial():
     finally:
         monitor.MAX_ROWS = old_cap
     assert monitor.view(events, now=NOW, partial=True)["partial"] is True
+
+
+def test_an_allowed_request_that_failed_is_marked():
+    """Allowed is the decision. A request that then got no answer, or an error
+    from the destination, must not read like one that worked."""
+    from agent_keychain.ui import monitor
+    base = {"ts": "2026-12-10T10:00:00Z", "credential": "k", "host": "h.example", "method": "GET", "decision": "allowed"}
+    ok = monitor.public({**base, "reason": "ok", "status": 200, "success": True}, "a")
+    no_answer = monitor.public({**base, "reason": "Could not connect", "success": False}, "b")
+    refused = monitor.public({**base, "reason": "HTTP Error: 404", "status": 404, "success": False}, "c")
+    older = monitor.public({**base, "reason": "ok"}, "d")                 # written before success was recorded
+    blocked = monitor.public({**base, "decision": "blocked", "reason": "domain", "success": False}, "e")
+    assert [r["failed"] for r in (ok, no_answer, refused, older, blocked)] == [False, True, True, False, False]
+    assert no_answer["result"] == refused["result"] == "allowed"
+    assert no_answer["status"] is None and refused["status"] == 404
+    cut_off = monitor.public({**base, "reason": "gateway stream aborted (h)", "status": 200, "success": False}, "f")
+    assert [r["failure"] for r in (ok, no_answer, refused, cut_off)] == ["", "incomplete", "refused", "incomplete"]
