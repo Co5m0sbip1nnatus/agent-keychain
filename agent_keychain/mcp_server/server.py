@@ -84,11 +84,13 @@ def list_available_credentials() -> str:
     except Exception as exc:
         return f"Error: Agent Keychain helper unreachable — {exc}"
     if not creds:
-        return "No credentials stored. Use the CLI to add credentials first."
+        return ("No keys are stored yet. Ask the human to add one in the Agent Keychain app "
+                "(Keys, then Add Key). You cannot add keys yourself.")
     return "Available credentials:\n" + "\n".join(f"- {name} (type: {service})" for name, service in creds)
 
 @mcp.tool()
-def secure_http_request(credential_name: str, url: str, method: str = "GET", body: str = "") -> str:
+def secure_http_request(credential_name: str, url: str, method: str = "GET", body: str = "", *,
+                        purpose: str) -> str:
     """
     Make an authenticated HTTP request using a stored credential.
     The credential is injected into the Authorization header by the proxy --
@@ -100,9 +102,20 @@ def secure_http_request(credential_name: str, url: str, method: str = "GET", bod
     Args:
         credential_name: Name of the stored credential to use (see list_available_credentials)
         url: The HTTPS URL to request
+        purpose: In one sentence, say what this request will do for the user. Include the
+            task or resource when useful, for example "Fetch open pull requests for the
+            site repository." Do not include secrets, full URLs, or request bodies.
+            The human reads this later next to the request.
         method: HTTP method (GET, POST, PUT, DELETE, PATCH)
         body: Optional JSON request body for POST/PUT/PATCH requests
     """
+    purpose = " ".join(str(purpose or "").split())
+    if not purpose:
+        # Asked for before anything reaches the vault: this is not a decision
+        # about the key, and it is not counted as a blocked request.
+        return ("Error: add a purpose before requesting this key. For example: "
+                "'Fetch open pull requests for the site repository.'")
+    project = _project()
     # Helper mode: the daemon owns the vault, the policy decision, the worker
     # and the audit trail; this process never touches a secret. If the helper
     # is configured but down, refuse rather than fall back to a local vault.
@@ -113,13 +126,53 @@ def secure_http_request(credential_name: str, url: str, method: str = "GET", bod
     if h is not None:
         from agent_keychain.helper.client import HelperUnavailable
         try:
-            return h.http_request(credential_name, url, method, body)
+            return h.http_request(credential_name, url, method, body, purpose=purpose, project=project)
         except HelperUnavailable as exc:
             return f"Error: Agent Keychain helper unreachable (fail-closed; no user-mode fallback) — {exc}"
         except Exception as exc:
             return f"Error: Agent Keychain helper request failed — {exc}"
 
     # User mode: the same gauntlet, run here.
+    token = audit_log.set_context(_stated(purpose, project))
+    try:
+        return _user_mode_request(credential_name, url, method, body)
+    finally:
+        audit_log.reset_context(token)
+
+
+def _stated(purpose: str, project: str) -> dict:
+    """The agent's words as they may be kept in the audit log: the whole value
+    redacted first, then bounded; left out if that could not be done."""
+    out = {}
+    for key, value, limit in (("purpose", purpose, 200), ("project", project, 120)):
+        if not value or len(value) > 4096:
+            continue
+        try:
+            from agent_keychain.gateway.dlp_stream import SecretMatcher
+            vault.reload()
+            text = SecretMatcher(vault.secret_fingerprints()).redact(value)[0]    # the stored keys themselves
+            text = redact(text)[0]                                                # and anything key-shaped
+        except Exception:
+            continue
+        text = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())[:limit]
+        if text:
+            out[key] = text
+    return out
+
+
+def _project() -> str:
+    """The folder this server was started in — the agent session's project —
+    written with ~. Reported by this process, so a claim, not an observation."""
+    try:
+        path, home = os.getcwd(), os.path.expanduser("~")
+    except OSError:
+        return ""
+    if path == home or path.startswith(home + os.sep):
+        path = "~" + path[len(home):]
+    return path[:120]
+
+
+def _user_mode_request(credential_name: str, url: str, method: str, body: str) -> str:
     from agent_keychain import policy
     from agent_keychain.helper.service import outcome_text
     rejection, entry, host, method = policy.evaluate(vault, credential_name, url, method, body)
@@ -200,5 +253,19 @@ def scan_file_for_secrets(file_path: str) -> str:
     return result
 
 
+def _announce() -> None:
+    """Tell the helper this server has started. The helper records who
+    connected as the operating system reports it (this process and the agent
+    that launched it); the app shows that as "your agent is connected".
+    Best effort: a helper that is down is reported by the tools themselves."""
+    try:
+        h = _helper()
+        if h is not None:
+            h.call("announce", client="mcp")
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    _announce()
     mcp.run(transport="stdio")

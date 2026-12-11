@@ -126,6 +126,24 @@ def _darwin_ppid(pid: int) -> Optional[int]:
         return None
 
 
+def _started(pid: int) -> Optional[int]:
+    """When a live process started (seconds since the epoch), best effort.
+    With the pid it names one run of a program: pids are reused, start times
+    are not, so the pair tells two sessions of the same agent apart."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        if _darwin_ppid(pid) is None and not _kinfo_ok:
+            return None
+        raw = _darwin_kinfo(pid)
+        if raw is None or struct.unpack_from("i", raw, _KINFO_PID)[0] != pid:
+            return None
+        seconds = struct.unpack_from("q", raw, 0)[0]          # kp_proc.p_starttime.tv_sec
+        return seconds if 0 < seconds < 1 << 40 else None
+    except (OSError, AttributeError, struct.error, ValueError):
+        return None
+
+
 def _exe_and_parent(pid: int) -> tuple[Optional[str], Optional[int]]:
     """(executable path, parent pid) of a live process, best effort."""
     if sys.platform.startswith("linux"):
@@ -162,9 +180,10 @@ def _exe_and_parent(pid: int) -> tuple[Optional[str], Optional[int]]:
 
 def peer_info(sock: socket.socket) -> dict:
     """Kernel-observed provenance of a connection for the audit log:
-    ``{"uid", "pid", "exe", "chain"}`` where ``chain`` lists the process and
-    its ancestors (executable paths, nearest first). Missing pieces are
-    simply absent; this never raises."""
+    ``{"uid", "pid", "exe", "chain", "procs"}`` where ``chain`` lists the
+    process and its ancestors (executable paths, nearest first) and ``procs``
+    gives, in the same order, each one's ``[pid, start time]``. Missing pieces
+    are simply absent; this never raises."""
     info: dict = {}
     uid = peer_uid_or_none(sock)
     if uid is not None:
@@ -174,6 +193,7 @@ def peer_info(sock: socket.socket) -> dict:
         return info
     info["pid"] = pid
     chain = []
+    procs = []
     seen = set()
     current: Optional[int] = pid
     while current and current > 1 and current not in seen and len(chain) < MAX_CHAIN:
@@ -183,8 +203,10 @@ def peer_info(sock: socket.socket) -> dict:
             break
         # a path is chosen by whoever started the process: keep it printable
         chain.append("".join(ch if ch.isprintable() else "?" for ch in (exe or "?"))[:MAX_EXE])
+        procs.append([current, _started(current)])
         current = parent
     if chain:
         info["exe"] = chain[0]
         info["chain"] = chain
+        info["procs"] = procs
     return info

@@ -363,6 +363,14 @@ class ApprovalStore:
         self._conn.execute("UPDATE challenges SET status = 'expired', decided_at = ? WHERE status = 'pending' AND expires_at < ?",
                            (now, now))
 
+    def abandon(self, challenge_id: str, now: Optional[float] = None) -> bool:
+        """Nobody is waiting for this answer any more: a pending challenge
+        ends here, so a signature that arrives later applies to nothing."""
+        now = time.time() if now is None else now
+        cur = self._conn.execute("UPDATE challenges SET status = 'expired', decided_at = ? "
+                                 "WHERE id = ? AND status = 'pending'", (now, challenge_id))
+        return cur.rowcount == 1
+
     def decide(self, challenge_id: str, approved: bool, approver_id: Optional[str], now: Optional[float] = None,
                signature: Optional[bytes] = None) -> dict:
         now = time.time() if now is None else now

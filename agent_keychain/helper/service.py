@@ -29,7 +29,12 @@ MAX_OBSERVE_INPUT = 4096          # per field; longer input is refused, never cu
 OBSERVE_PER_MINUTE = 120
 MAX_AUDIT_EVENTS = 5000           # most events one audit call returns (a response frame is bounded)
 OBSERVERS = {"cli", "hook", "mcp"}
+ANNOUNCERS = {"mcp"}
+ANNOUNCE_PER_MINUTE = 30
 MAX_REDACT_TEXT = 8 * 1024 * 1024
+MAX_PURPOSE = 200                 # an agent's one-sentence reason for a request, as kept in the audit log
+MAX_PROJECT = 120                 # the folder it says it works in
+MAX_STATED_INPUT = 4096           # longer than this is not a sentence: not kept at all
 WINDOW_SECONDS = 30 * 60          # a signed "window" approval opens the credential for this long
 APPROVAL_WAIT = 90                # how long a request waits for a human before giving up
 
@@ -60,6 +65,7 @@ class HelperService:
         self.waiters: dict = {}
         self._loop = None
         self._observe_throttle = audit_log.Throttle(OBSERVE_PER_MINUTE)
+        self._announce_throttle = audit_log.Throttle(ANNOUNCE_PER_MINUTE)
 
     def attach_loop(self, loop) -> None:
         self._loop = loop
@@ -325,6 +331,34 @@ class HelperService:
             return {"text": rejection.message, "blocked": True}
         return self.dispatch_request(credential_name, url, method, body)
 
+    def stated(self, purpose, project) -> dict:
+        """What an agent says about a request it is making: why, and from
+        which folder. Kept for the human to read later, as claims. The whole
+        value is redacted before it is cleaned or cut (cutting first could
+        split a secret so that it no longer matches), with no exemption for
+        issued surrogates: a bearer value has no business in the log. What is
+        kept is bounded by its size as written, so that these words can never
+        crowd the observed peer out of the record. Never consulted when
+        deciding."""
+        out = {}
+        matcher = None
+        for key, value, limit in (("purpose", purpose, MAX_PURPOSE), ("project", project, MAX_PROJECT)):
+            if not isinstance(value, str) or not value or len(value) > MAX_STATED_INPUT:
+                continue
+            try:
+                if matcher is None:
+                    self.vault.reload()
+                    matcher = SecretMatcher(self.vault.secret_fingerprints())
+                text = matcher.redact(value)[0]
+            except Exception:
+                continue                      # could not be checked: not kept
+            text = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())[:limit]
+            while text and len(json.dumps(text)) > 2 * limit:     # escapes count: this is its size in the log
+                text = text[:-8]
+            if text:
+                out[key] = text
+        return out
+
     def redact(self, text: str) -> dict:
         if not isinstance(text, str):
             raise ServiceError("bad_args", "text must be a string")
@@ -408,6 +442,30 @@ class HelperService:
             raise ServiceError("bad_args", "reported must be true, false or absent")
         return audit_log.read_events(limit=limit, credential=credential, blocked_only=bool(blocked_only),
                                      reported=reported)
+
+    def announce(self, client: str) -> bool:
+        """A client reports that it has started. The name it gives is its own
+        claim; what makes the record worth anything is the peer written next
+        to it (uid, pid, executable, parent chain), which the kernel reported
+        and the caller cannot choose. Returns False when over the limit."""
+        if client not in ANNOUNCERS:
+            raise ServiceError("bad_args", f"client must be one of {sorted(ANNOUNCERS)}")
+        ok, _ = self._announce_throttle.allow()
+        if not ok:
+            return False
+        audit_log.record("-", "-", audit_log.CONTROL, audit_log.ALLOWED, f"client connected: {client}",
+                         extra={"control": True, "client": client})
+        return True
+
+    def connections(self, limit: int = 50) -> list[dict]:
+        """The most recent announcements, newest last: when, which client,
+        and the observed peer."""
+        try:
+            limit = max(1, min(int(limit), 200))
+        except (TypeError, ValueError):
+            raise ServiceError("bad_args", "limit must be a number")
+        seen = audit_log.last_matching(lambda e: bool(e.get("control") and e.get("client")), limit)
+        return [{"ts": e.get("ts"), "client": e.get("client"), "peer": e.get("peer") or {}} for e in seen]
 
     def audit_summary(self, min_count: int = 2) -> list[dict]:
         """Repeated refusals grouped by credential and reason, computed here

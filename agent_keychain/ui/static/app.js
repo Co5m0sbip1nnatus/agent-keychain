@@ -20,8 +20,12 @@
   var state = {
     tab: 'keys', info: null, keys: [], sel: null, panel: 'detail', confirm: null,
     events: [], summary: { week: 0, blocked: 0, hosts: 0, callers: 0 },
-    monKey: '', blockedOnly: false, ev: null, addError: '', busy: false, fatal: '',
-    waiting: ''   // what a Touch ID prompt is currently being answered for
+    addError: '', busy: false, fatal: '',
+    mon: { range: '7d', key: '', session: '', result: '', q: '', from: null, to: null, limit: 200, view: 'req', sel: null,
+      tech: false, filters: false, searching: false, cues: false, showControl: false, confirm: null, open: {}, openDays: {}, data: null, stale: '' },
+    waiting: '',  // what a Touch ID prompt is currently being answered for
+    setup: null,  // first-run set-up as the server sees it
+    wiz: { step: 0, busy: false, msg: '', chosen: '', findings: null, picked: {}, edits: {}, results: {}, left: [] }
   };
   var main = document.getElementById('main');
 
@@ -39,6 +43,7 @@
     for (i = 2; i < arguments.length; i++) {
       var c = arguments[i];
       if (c == null || c === false) { continue; }
+      if (Array.isArray(c)) { c.forEach(function (x) { if (x) { el.appendChild(x); } }); continue; }
       el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
     }
     return el;
@@ -105,37 +110,6 @@
     return t.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ', ' + hm;
   }
 
-  var WHY = {
-    'host not in allowed domains': 'The destination is not one of this key’s allowed domains, so the key was not sent.',
-    'no allowed domains': 'This key has no allowed domains, so it cannot be sent anywhere.',
-    'method not in scope': 'This key is limited to other HTTP methods.',
-    'path not in scope': 'This key is limited to other URL paths.',
-    'awaiting approval': 'This key needs your approval and none was open at the time.',
-    'rate limit exceeded': 'The key was used more often than its rate limit allows.',
-    'credential disabled': 'The key was disabled at the time.',
-    'credential not found': 'No key with this name exists.',
-    'non-https url': 'Keys are only sent over HTTPS.',
-    'audit log not writable': 'The request could not be logged, so it was refused.'
-  };
-  function why(e) {
-    if (e.decision !== 'blocked') {
-      return e.reason && e.reason !== 'ok'
-        ? 'The request passed every check and the key was attached, but the call itself failed.'
-        : 'The request passed every check and the key was attached.';
-    }
-    var r = e.reason || '';
-    if (WHY[r]) { return WHY[r]; }
-    if (r.indexOf('secret in request') === 0) { return 'The request itself contained what looks like another secret.'; }
-    if (r.indexOf('redirect blocked') === 0) { return 'The server tried to redirect the request elsewhere; redirects are never followed with a key attached.'; }
-    return 'The request was refused by policy.';
-  }
-  function outcome(e) {
-    if (e.decision === 'blocked') { return e.reason || 'Blocked'; }
-    if (e.status != null) { return 'Status ' + e.status; }
-    return e.reason || 'Allowed';
-  }
-  function evId(e) { return [e.ts, e.credential, e.host, e.method, e.decision, e.reason].join('|'); }
-
   function selected() {
     var i;
     for (i = 0; i < state.keys.length; i++) { if (state.keys[i].name === state.sel) { return state.keys[i]; } }
@@ -155,22 +129,17 @@
   function loadState() {
     return api('GET', '/api/state').then(function (info) { state.info = info; });
   }
-  function loadEvents() {
-    var q = '?limit=300' + (state.monKey ? '&credential=' + encodeURIComponent(state.monKey) : '') +
-            (state.blockedOnly ? '&blocked=1' : '');
-    return api('GET', '/api/events' + q).then(function (d) { state.events = d.events; state.summary = d.summary; });
-  }
   var lastShown = '';
   function renderIfChanged() {
     // A background refresh that changed nothing must not rebuild the page:
     // that would drop keyboard focus and hover every few seconds.
-    var sig = JSON.stringify([state.keys, state.events, state.summary, touchId(), pending(), state.waiting]);
+    var sig = JSON.stringify([state.keys, state.mon.data, state.mon.stale, touchId(), pending(), state.waiting, state.setup]);
     if (sig === lastShown && main.firstChild) { return; }
     lastShown = sig;
     render();
   }
   function refresh() {
-    return Promise.all([loadState(), loadKeys(), loadEvents()]).then(function () {
+    return Promise.all([loadState(), loadKeys(), loadEvents(), loadSetup()]).then(function () {
       if (state.fatal) { state.fatal = ''; lastShown = ''; }
       renderIfChanged();
     }, function (err) {
@@ -365,7 +334,7 @@
       ro ? h('p', { class: 'note', text: state.info.read_only_reason }) : null,
       h('div', { class: 'panel-foot' },
         h('button', { class: 'btn', text: 'View Activity', onclick: function () {
-          state.tab = 'mon'; state.monKey = k.name; state.blockedOnly = false; state.ev = null; loadEvents().then(render, fail); render();
+          state.tab = 'mon'; state.mon.view = 'req'; monSet({ key: k.name, session: '', result: '', q: '', from: null, to: null });
         } }),
         h('button', { class: 'btn danger', disabled: ro,
           text: state.confirm === k.name ? 'Click Again to Delete' : 'Delete Key',
@@ -474,96 +443,709 @@
       side);
   }
 
-  function eventRow(e) {
-    var bad = e.decision === 'blocked', on = state.ev === evId(e);
-    return h('tr', { class: on ? 'on' : null },
-      h('td', {}, h('button', { class: 'row-btn muted nowrap num', 'aria-pressed': on ? 'true' : 'false', text: when(e.ts),
-        onclick: function () { state.ev = evId(e); render(); } })),
-      h('td', { class: 'mono wrap', text: e.credential }),
-      h('td', { class: 'mono wrap', text: e.host }),
-      h('td', { class: 'mono', text: e.method }),
-      h('td', {}, h('span', { class: 'status' + (bad ? ' is-bad' : '') },
-        h('span', { class: 'dot ' + (bad ? 'bad' : 'plain'), 'aria-hidden': 'true' }), bad ? 'Blocked' : 'Allowed')),
-      h('td', { class: 'mono muted wrap', text: e.actor || '—' }));
+  // ---- monitoring -----------------------------------------------------------
+  // One calm list by default: when, which key went where, the result; under
+  // it, which session and the reason the agent gave. Everything else is one
+  // click away. What macOS observed and what the agent said are never mixed.
+  var RANGE_LABEL = { '24h': 'Last 24 hours', '7d': 'Last 7 days', '30d': 'Last 30 days', 'all': 'All recorded' };
+  var RESULT_LABEL = { allowed: 'Allowed', blocked: 'Blocked', unknown: 'Outcome not recorded' };
+  var REASON = {
+    'host not in allowed domains': ['Domain not allowed', 'This key does not allow requests to {host}. The key was not sent.'],
+    'no allowed domains': ['No domains allowed', 'This key has no allowed domains, so it cannot be sent anywhere.'],
+    'method not in scope': ['Method not allowed', 'This key does not allow {method} requests. The key was not sent.'],
+    'path not in scope': ['Path not allowed', 'The requested path was outside this key’s rules. The path itself is not stored.'],
+    'awaiting approval': ['Approval required', 'This key needs your approval and none was open at the time. The key was not sent.'],
+    'rate limit exceeded': ['Rate limit reached', 'This key had reached its request limit. The key was not sent.'],
+    'credential disabled': ['Key disabled', 'This key was disabled at the time. The key was not sent.'],
+    'credential not found': ['No such key', 'No key with this name exists.'],
+    'non-https url': ['Not HTTPS', 'Keys are only sent over HTTPS. The key was not sent.'],
+    'audit log not writable': ['Could not be logged', 'The request could not be logged, so it was refused.']
+  };
+  function reasonOf(e) {
+    var r = e.reason || '', hit = REASON[r];
+    if (!hit && r.indexOf('secret in request') === 0) { hit = ['Possible secret in request', 'The request appeared to contain another secret, so it was stopped before this key was sent.']; }
+    if (!hit && r.indexOf('redirect blocked') >= 0) { hit = ['Redirect refused', 'The key was sent to {host}. Its redirect was not followed with the key.']; }
+    if (!hit && /approval|approved/.test(r)) { hit = ['Approval not completed', 'Approval was required and was not given in time. The key was not sent.']; }
+    if (!hit) { hit = [r ? r.charAt(0).toUpperCase() + r.slice(1) : 'Blocked', 'The request was refused by this key’s rules.']; }
+    return { label: hit[0], text: hit[1].replace('{host}', e.host || 'that host').replace('{method}', e.method || 'such') };
   }
-
-  function eventPanel(e) {
-    var bad = e.decision === 'blocked';
-    return h('aside', { class: 'panel', 'aria-label': 'Request detail' },
-      h('div', { class: 'panel-head' },
-        h('div', {}, h('h2', { class: bad ? 'is-bad' : null, text: bad ? 'Blocked' : 'Allowed' }),
-          h('span', { class: 'muted', text: why(e) })),
-        h('button', { class: 'icon-btn', 'aria-label': 'Close detail', text: '×',
-          onclick: function () { state.ev = null; render(); } })),
-      h('div', { class: 'group' },
-        kv('Time', when(e.ts)), kv('Key', e.credential, true), kv('Destination', e.host, true),
-        kv('Method', e.method, true), kv('Outcome', outcome(e)), kv('Caller', e.actor || 'Not reported', !!e.actor)),
-      h('p', { class: 'note', text: 'Caller is what the process reported about itself, not a verified identity. Secret values, full URLs and request bodies are never logged.' }),
-      h('div', { class: 'panel-foot' },
-        h('button', { class: 'btn', text: 'Open Key', onclick: function () {
-          state.tab = 'keys'; state.sel = e.credential; state.panel = 'detail'; render();
-        } })));
+  function clock(iso) {
+    var t = new Date(iso);
+    return isNaN(t.getTime()) ? '' : t.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
   }
-
-  function monView() {
-    var s = state.summary, i, ev = null;
-    for (i = 0; i < state.events.length; i++) { if (evId(state.events[i]) === state.ev) { ev = state.events[i]; break; } }
-    var select = h('select', { class: 'field', 'aria-label': 'Key',
-      onchange: function () { state.monKey = select.value; state.ev = null; loadEvents().then(render, fail); } },
-      h('option', { value: '', text: 'All keys' }));
-    state.keys.forEach(function (k) { select.appendChild(h('option', { value: k.name, text: k.name })); });
-    if (state.monKey && !selectHas(select, state.monKey)) { select.appendChild(h('option', { value: state.monKey, text: state.monKey })); }
-    select.value = state.monKey;
-    function seg(label, blocked) {
-      return h('button', { 'aria-pressed': state.blockedOnly === blocked ? 'true' : 'false', text: label,
-        onclick: function () { state.blockedOnly = blocked; state.ev = null; loadEvents().then(render, fail); } });
+  function dayOf(iso) {
+    var t = new Date(iso);
+    if (isNaN(t.getTime())) { return 'Undated'; }
+    var today = new Date(); today.setHours(0, 0, 0, 0);
+    var day = new Date(t); day.setHours(0, 0, 0, 0);
+    var diff = Math.round((today - day) / 86400000);
+    return diff === 0 ? 'Today' : diff === 1 ? 'Yesterday' : t.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  }
+  function dayKey(iso) {
+    var t = new Date(iso);
+    return isNaN(t.getTime()) ? 'undated' : t.getFullYear() + '-' + t.getMonth() + '-' + t.getDate();
+  }
+  function dayLabel(iso) {
+    var t = new Date(iso), label = dayOf(iso);
+    if (isNaN(t.getTime()) || t.getFullYear() === new Date().getFullYear()) { return label; }
+    return label + ', ' + t.getFullYear();
+  }
+  function exact(iso) {
+    var t = new Date(iso);
+    if (isNaN(t.getTime())) { return iso || ''; }
+    return t.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) + ' · ' +
+      t.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short' });
+  }
+  // Agent · project, plus the start time only when two sessions would read the same.
+  function sessionName(s, full) {
+    if (!s) { return 'Unknown'; }
+    var parts = [s.agent || 'Unknown'];
+    if (s.project) { parts.push(s.project); }
+    if (s.started && (full || s.ambiguous)) {
+      parts.push((full ? 'started ' : '') + (dayOf(s.started) === 'Today' ? clock(s.started) : when(s.started)));
     }
-    var rows = document.createDocumentFragment();
-    state.events.forEach(function (e) { rows.appendChild(eventRow(e)); });
-    return h('div', { class: 'split' },
-      h('section', { class: 'list' },
-        h('div', { class: 'bar' },
-          h('h1', { class: 'grow', text: 'Monitoring' }), select,
-          h('div', { class: 'seg', role: 'group', 'aria-label': 'Result filter' }, seg('All', false), seg('Blocked', true))),
-        h('div', { class: 'stats' },
-          h('div', { class: 'stat' }, h('span', { text: 'Requests, 7 days' }), h('b', { text: String(s.week) })),
-          h('div', { class: 'stat' }, h('span', { text: 'Blocked' }), h('b', { class: s.blocked ? 'is-bad' : null, text: String(s.blocked) })),
-          h('div', { class: 'stat' }, h('span', { text: 'Destinations' }), h('b', { text: String(s.hosts) })),
-          h('div', { class: 'stat' }, h('span', { text: 'Callers' }), h('b', { text: String(s.callers) }))),
-        state.events.length ? h('div', { class: 'scroll-x' },
-          h('table', { class: 'events-table' },
-            h('thead', {}, h('tr', {},
-              h('th', { scope: 'col', text: 'Time' }), h('th', { scope: 'col', text: 'Key' }),
-              h('th', { scope: 'col', text: 'Destination' }), h('th', { scope: 'col', text: 'Method' }),
-              h('th', { scope: 'col', text: 'Result' }), h('th', { scope: 'col', text: 'Caller' }))),
-            h('tbody', {}, rows)))
-          : emptyBlock('Nothing to show', state.blockedOnly || state.monKey ? 'No activity matches this filter.' : 'Requests made with your keys will appear here.')),
-      ev ? eventPanel(ev) : null);
+    return parts.join(' · ');
   }
-  function selectHas(select, value) {
-    var i;
-    for (i = 0; i < select.options.length; i++) { if (select.options[i].value === value) { return true; } }
-    return false;
+  function saysLine(e) {
+    if (e.purpose_state === 'given') { return 'Agent says: ' + e.purpose; }
+    return e.purpose_state === 'gateway' ? 'Reason unavailable' : 'No reason supplied by agent';
+  }
+  function mon() { return state.mon; }
+  function monData() { return state.mon.data || { summary: { allowed: 0, blocked: 0, unknown: 0 }, buckets: [], cues: [], rows: [], shown: 0, total: 0, sessions: [], reports: [], report_count: 0, analysis: { sessions: [], reasons: [], keys: [], pairs: [] }, keys: [] }; }
+  function monQuery() {
+    var m = state.mon, q = ['range=' + m.range, 'limit=' + m.limit];
+    ['key', 'session', 'result', 'q'].forEach(function (k) { if (m[k]) { q.push(k + '=' + encodeURIComponent(m[k])); } });
+    if (m.from != null) { q.push('from=' + m.from, 'to=' + m.to); }
+    return '?' + q.join('&');
+  }
+  function loadEvents() {
+    return api('GET', '/api/monitor' + monQuery()).then(function (d) { state.mon.data = d; state.mon.stale = ''; }, function (err) {
+      if (!state.mon.data) { throw err; }
+      state.mon.stale = 'Couldn’t update activity. Showing what was loaded before.';   // never turn a failed load into zeros
+    });
+  }
+  function monSet(changes) {
+    var m = state.mon, k;
+    for (k in changes) { if (Object.prototype.hasOwnProperty.call(changes, k)) { m[k] = changes[k]; } }
+    m.sel = null; m.limit = 200;
+    loadEvents().then(render, fail);
+  }
+  function monClear() { monSet({ key: '', session: '', result: '', q: '', from: null, to: null, showControl: false }); }
+  function monFilterCount() {
+    var m = state.mon;
+    return (m.key ? 1 : 0) + (m.session ? 1 : 0) + (m.result ? 1 : 0) + (m.from != null ? 1 : 0) + (m.showControl ? 1 : 0);
+  }
+  function applyFilter(f) {
+    if (!f) { return; }
+    var next = { view: 'req', key: f.key || state.mon.key, session: f.session || state.mon.session,
+      result: f.result || '', q: f.q || '' };
+    state.mon.view = 'req';
+    monSet(next);
+  }
+  function findRow(id) {
+    var rows = monData().rows, i, j;
+    for (i = 0; i < rows.length; i++) {
+      if (rows[i].id === id) { return rows[i]; }
+      if (rows[i].kind === 'fold') { for (j = 0; j < rows[i].events.length; j++) { if (rows[i].events[j].id === id) { return rows[i].events[j]; } } }
+    }
+    return null;
+  }
+
+  function monStrip() {
+    var b = monData().buckets, max = 1, svg, NS = 'http://www.w3.org/2000/svg', W = 880, base = 48;
+    if (!b.length) { return null; }
+    b.forEach(function (x) { max = Math.max(max, x.allowed + x.blocked + x.unknown); });
+    function el(name, attrs) {
+      var e = document.createElementNS(NS, name), k;
+      for (k in attrs) { if (Object.prototype.hasOwnProperty.call(attrs, k)) { e.setAttribute(k, attrs[k]); } }
+      return e;
+    }
+    svg = el('svg', { viewBox: '0 0 ' + W + ' 66', preserveAspectRatio: 'none', class: 'strip-svg', role: 'img',
+      'aria-label': 'Requests over time' });
+    svg.appendChild(el('line', { x1: 0, x2: W, y1: base, y2: base, class: 'strip-axis' }));
+    var bw = W / b.length, every = Math.max(1, Math.round(b.length / 7));
+    b.forEach(function (x, i) {
+      var left = i * bw + 2, w = Math.max(2, bw - 5), y = base, total = x.allowed + x.blocked + x.unknown;
+      [['c-a', x.allowed], ['c-b', x.blocked], ['c-u', x.unknown]].forEach(function (p) {
+        var hgt = (p[1] / max) * 44;
+        y -= hgt;
+        if (p[1]) { svg.appendChild(el('rect', { class: p[0], x: left, y: y, width: w, height: hgt, rx: 1.5 })); }
+      });
+      if (total) {
+        var hit = el('rect', { class: 'strip-hit', x: i * bw, y: 0, width: bw, height: base, tabindex: 0, role: 'button',
+          'aria-label': total + ' requests, ' + when(x.start) });
+        var t = el('title', {});
+        t.textContent = when(x.start) + ' — ' + x.allowed + ' allowed, ' + x.blocked + ' blocked' + (x.unknown ? ', ' + x.unknown + ' not recorded' : '');
+        hit.appendChild(t);
+        var go = function () { monSet({ from: x.from, to: x.to }); };
+        hit.addEventListener('click', go);
+        hit.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } });
+        svg.appendChild(hit);
+      }
+      if (i % every === 0) {
+        var label = el('text', { x: left, y: 62, class: 'strip-label' });
+        var d = new Date(x.start);
+        label.textContent = state.mon.range === '24h' ? clock(x.start) : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        svg.appendChild(label);
+      }
+    });
+    return h('div', { class: 'strip' }, svg);
+  }
+
+  function monRow(e, inner) {
+    var on = state.mon.sel === e.id, cls = e.result === 'blocked' ? ' bad' : e.result === 'unknown' ? ' unk' : '';
+    var right = e.result === 'blocked' ? reasonOf(e).label : e.result === 'unknown' ? 'The key may have been sent' : '';
+    return h('button', { class: 'mrow' + (on ? ' on' : '') + (inner ? ' inner' : ''), type: 'button', 'aria-pressed': on ? 'true' : 'false',
+      onclick: function () { state.mon.sel = on ? null : e.id; state.mon.tech = false; render(); } },
+      h('span', { class: 't', text: clock(e.ts) }),
+      h('span', { class: 'what', text: e.key + ' → ' + (e.host || '—') }),
+      h('span', { class: 'res' + cls, text: RESULT_LABEL[e.result] }),
+      h('span', { class: 'l2' }, h('b', { text: sessionName(e.session) }), h('span', { text: ' — ' + saysLine(e) })),
+      h('span', { class: 'why', text: right }));
+  }
+  function monFold(f) {
+    var open = !!state.mon.open[f.id];
+    var head = h('button', { class: 'mrow', type: 'button', 'aria-expanded': open ? 'true' : 'false',
+      onclick: function () { state.mon.open[f.id] = !open; render(); } },
+      h('span', { class: 't', text: clock(f.ts) }),
+      h('span', { class: 'what', text: f.key + ' → ' + plural(f.hosts, 'domain') }),
+      h('span', { class: 'res bad', text: f.count + ' blocked' }),
+      h('span', { class: 'l2' }, h('b', { text: sessionName(f.session) }),
+        h('span', { text: ' — ' + f.count + ' requests since ' + clock(f.first) + ' · ' + (open ? 'Collapse' : 'Expand') })),
+      h('span', { class: 'why', text: reasonOf(f).label }));
+    if (!open) { return [head]; }
+    return [head].concat(f.events.map(function (e) { return monRow(e, true); }));
+  }
+  function controlRow(e) {
+    var text = (e.reason || 'Recorded').replace(/^./, function (c) { return c.toUpperCase(); });
+    return h('div', { class: 'mrow ctl' },
+      h('span', { class: 't', text: clock(e.ts) }),
+      h('span', { class: 'l2', text: text + (e.key && e.key !== '-' ? ' · ' + e.key : '') }),
+      h('span', { class: 'why', text: 'Recorded by vault' }));
+  }
+  function monList() {
+    var d = monData(), out = [], days = [], byDay = {};
+    d.rows.forEach(function (r) {
+      var day = dayKey(r.ts);              // the full date: "Dec 10" of two different years are two days
+      if (!byDay[day]) { byDay[day] = { requests: [], control: [], label: dayLabel(r.ts) }; days.push(day); }
+      byDay[day][r.kind === 'control' ? 'control' : 'requests'].push(r);
+    });
+    days.forEach(function (day) {
+      var g = byDay[day], shown = state.mon.showControl || state.mon.openDays[day];
+      out.push(h('div', { class: 'dayh', text: g.label }));
+      var rows = shown ? g.requests.concat(g.control).sort(function (a, b) { return a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0; }) : g.requests;
+      rows.forEach(function (r) {
+        if (r.kind === 'fold') { monFold(r).forEach(function (x) { out.push(x); }); }
+        else if (r.kind === 'control') { out.push(controlRow(r)); }
+        else { out.push(monRow(r)); }
+      });
+      if (g.control.length && !state.mon.showControl) {
+        out.push(h('div', { class: 'quiet' }, h('span', {},
+          h('span', { text: plural(g.control.length, 'approval') + ' and key changes · ' }),
+          h('button', { class: 'link strong', type: 'button', text: shown ? 'Hide' : 'Show',
+            onclick: function () { state.mon.openDays[day] = !shown; render(); } }))));
+      }
+    });
+    if (!d.rows.length) {
+      out.push(emptyBlock(monFilterCount() || state.mon.q ? 'No activity matches these filters' : 'No key requests recorded in this period',
+        monFilterCount() || state.mon.q ? 'Clear the filters to see everything.' : 'Requests made through Agent Keychain will appear here.'));
+    } else if (d.total > d.shown) {
+      out.push(h('div', { class: 'quiet' },
+        h('span', { text: 'Showing the latest ' + d.shown + ' of ' + d.total + (d.more ? '' : '. Narrow the time range or search to reach older ones.') }),
+        d.more ? h('button', { class: 'link strong', type: 'button', text: 'Load older',
+          onclick: function () { state.mon.limit += 200; loadEvents().then(render, fail); } }) : null));
+    }
+    if (d.partial) {
+      out.push(h('div', { class: 'quiet' }, h('span', { text: 'Only the newest records of the log are loaded here; older ones are not included in these counts.' })));
+    }
+    return h('div', { class: 'mrows' }, out);
+  }
+
+  function monFilters() {
+    var m = state.mon, d = monData();
+    function select(label, value, options, key) {
+      var s = h('select', { class: 'field', 'aria-label': label, onchange: function () { var c = {}; c[key] = s.value; monSet(c); } },
+        options.map(function (o) { return h('option', { value: o[0], text: o[1] }); }));
+      if (value && !options.some(function (o) { return o[0] === value; })) { s.appendChild(h('option', { value: value, text: value })); }
+      s.value = value;
+      return h('label', {}, h('span', { text: label }), s);
+    }
+    var sessions = [['', 'All sessions']].concat(d.sessions.map(function (s) {
+      return [s.id, sessionName(s, true) + (s.live ? ' · open now' : '') + ' (' + s.count + ')'];
+    }));
+    return h('div', { class: 'pop', role: 'dialog', 'aria-label': 'Filters' },
+      select('Key', m.key, [['', 'All keys']].concat(d.keys.map(function (k) { return [k, k]; })), 'key'),
+      select('Session', m.session, sessions, 'session'),
+      select('Result', m.result, [['', 'All results'], ['allowed', 'Allowed'], ['blocked', 'Blocked'], ['unknown', 'Outcome not recorded']], 'result'),
+      h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: m.showControl,
+        onchange: function (ev) { m.showControl = ev.target.checked; render(); } }), h('span', { text: 'Show approvals and key changes' })),
+      m.from != null ? h('span', { class: 'note', text: 'Time: ' + when(new Date(m.from * 1000).toISOString()) + ' – ' + clock(new Date(m.to * 1000).toISOString()) }) : null,
+      h('span', { class: 'note', text: 'macOS identifies the process and session. Project names and reasons are supplied by the agent.' }),
+      h('button', { class: 'link', type: 'button', text: 'Clear filters', onclick: monClear }));
+  }
+  function monTop() {
+    var m = state.mon, d = monData(), s = d.summary, n = monFilterCount();
+    function v(id, text) {
+      return h('button', { class: 'navlink' + (m.view === id ? ' on' : ''), type: 'button', text: text,
+        onclick: function () { m.view = id; m.sel = null; render(); } });
+    }
+    function count(cls, n2, word) { return h('span', {}, h('i', { class: 'sw ' + cls, 'aria-hidden': 'true' }), h('span', { text: n2 + ' ' + word })); }
+    var range = h('select', { class: 'field', 'aria-label': 'Time range', onchange: function () { monSet({ range: range.value, from: null, to: null }); } },
+      ['24h', '7d', '30d', 'all'].map(function (r) { return h('option', { value: r, text: RANGE_LABEL[r] }); }));
+    range.value = m.range;
+    var cue = d.cues[0], more = d.cues.length - 1;
+    var search = m.searching || m.q
+      ? h('input', { class: 'field grow', type: 'search', value: m.q, placeholder: 'Search key, domain, session, reason, or request ID', 'aria-label': 'Search',
+          onkeydown: function (ev) { if (ev.key === 'Enter') { monSet({ q: ev.target.value.trim() }); } if (ev.key === 'Escape') { m.searching = false; monSet({ q: '' }); } } })
+      : h('button', { class: 'btn ico', type: 'button', 'aria-label': 'Search', text: '⌕', onclick: function () { m.searching = true; render(); var f = main.querySelector('input[type=search]'); if (f) { f.focus(); } } });
+    return h('div', { class: 'mtop' },
+      h('h1', { text: 'Monitoring' }),
+      h('div', { class: 'nav' }, v('req', 'Requests'), v('an', 'Analysis'), v('rep', 'Agent reports' + (d.report_count ? ' · ' + d.report_count : ''))),
+      h('div', { class: 'sum' }, count('c-a', s.allowed, 'allowed'), count('c-b', s.blocked, 'blocked'),
+        count('c-u', s.unknown, s.unknown === 1 ? 'outcome not recorded' : 'outcomes not recorded'),
+        h('span', { class: 'grow' }), h('span', { class: 'muted', text: m.stale || RANGE_LABEL[m.range] })),
+      cue ? h('div', { class: 'cue' }, h('span', { text: cue.text + ' · ' }),
+        h('button', { class: 'link strong', type: 'button', text: 'View', onclick: function () { applyFilter(cue.filter); } }),
+        more > 0 ? h('button', { class: 'link', type: 'button', text: m.cues ? 'Hide' : more + ' more', onclick: function () { m.cues = !m.cues; render(); } }) : null) : null,
+      m.cues ? d.cues.slice(1).map(function (c) {
+        return h('div', { class: 'cue' }, h('span', { text: c.text + ' · ' }),
+          h('button', { class: 'link strong', type: 'button', text: 'View', onclick: function () { applyFilter(c.filter); } }));
+      }) : null,
+      h('div', { class: 'tools' }, range,
+        h('button', { class: 'btn', type: 'button', 'aria-expanded': m.filters ? 'true' : 'false', text: 'Filters' + (n ? ' · ' + n : ''),
+          onclick: function () { m.filters = !m.filters; render(); } }),
+        search,
+        m.filters ? monFilters() : null),
+      monStrip());
+  }
+
+  function monPanel(e) {
+    var m = state.mon, title, lead, cls = '', key = null, i;
+    for (i = 0; i < state.keys.length; i++) { if (state.keys[i].name === e.key) { key = state.keys[i]; } }
+    if (e.result === 'blocked') { title = 'Blocked by vault'; lead = reasonOf(e).text; cls = ' bad'; }
+    else if (e.result === 'unknown') { title = 'Outcome not recorded'; lead = 'The vault recorded that the key was about to be sent, but no final result was saved. The key may have been sent.'; cls = ' unk'; }
+    else { title = 'Allowed by vault'; lead = 'The request passed this key’s rules and the key was attached.' + (e.status != null ? ' The destination answered HTTP ' + e.status + '.' : ''); }
+    var t = e.tech || { chain: [] };
+    function kv2(label, value, mono) { return value ? [h('span', { text: label }), h('span', { class: mono ? 'mono wrap' : 'wrap', text: value })] : []; }
+    var tech = [];
+    t.chain.forEach(function (p, idx) {
+      tech = tech.concat(kv2(idx ? 'Started by' : 'Process (macOS)', p.name + (p.pid ? ', pid ' + p.pid : ''), true));
+    });
+    tech = tech.concat(kv2('Session started', e.session && e.session.started ? exact(e.session.started) : ''),
+      kv2('Project (agent)', t.project, true), kv2('Name supplied', t.name_supplied || 'None'),
+      kv2('Logged reason', t.logged_reason, true), kv2('Method', e.method, true));
+    var rid = t.rid ? [h('span', { text: 'Request ID' }), h('span', { class: 'mono wrap' }, h('span', { text: t.rid + ' ' }), copyButton(t.rid))] : [];
+    return h('aside', { class: 'mpanel', 'aria-label': 'Request details' },
+      h('div', {},
+        h('div', { class: 'mpanel-head' }, h('h2', { class: cls.trim() || null, text: title }),
+          h('button', { class: 'icon-btn', 'aria-label': 'Close details', text: '×', onclick: function () { m.sel = null; render(); } })),
+        h('div', { class: 'muted lead', text: lead })),
+      h('div', {}, h('div', { class: 'lab', text: 'Reason given by agent' }),
+        e.purpose_state === 'given' ? h('div', { class: 'say', text: e.purpose })
+          : h('div', { class: 'muted', text: e.purpose_state === 'gateway' ? 'The gateway does not provide an agent reason.' : 'No reason supplied by agent.' }),
+        e.purpose_state === 'given' ? h('div', { class: 'lab under', text: 'Supplied by the agent; Agent Keychain cannot verify it.' }) : null),
+      h('div', {}, h('div', { class: 'lab', text: 'Request' }),
+        h('div', { class: 'req' }, h('span', { text: exact(e.ts) }), h('span', { class: 'mono wrap', text: e.key + ' → ' + (e.host || '—') }),
+          h('span', { class: 'mono', text: e.method }), h('span', { text: sessionName(e.session, true) }),
+          e.session && e.session.id ? h('button', { class: 'link strong left', type: 'button', text: 'Show this session’s activity',
+            onclick: function () { monSet({ session: e.session.id }); } }) : null)),
+      h('div', { class: 'acts' },
+        h('button', { class: 'btn', type: 'button', text: 'Open Key', disabled: !key,
+          onclick: function () { state.tab = 'keys'; state.sel = e.key; state.panel = 'detail'; render(); } }),
+        key && !key.disabled && !readOnly()
+          ? (m.confirm === e.key
+            ? h('span', { class: 'confirm' }, h('span', { class: 'note', text: 'Requests using it will be blocked until you turn it back on.' }),
+                h('button', { class: 'btn danger', type: 'button', disabled: state.busy, text: 'Disable ' + e.key,
+                  onclick: function () { m.confirm = null; setDisabled(key, true); } }))
+            : h('button', { class: 'btn danger', type: 'button', text: 'Disable Key', onclick: function () { m.confirm = e.key; render(); } }))
+          : key && key.disabled ? h('span', { class: 'note', text: 'This key is disabled.' }) : null),
+      h('div', { class: 'tech' },
+        h('button', { class: 'link', type: 'button', 'aria-expanded': m.tech ? 'true' : 'false', text: 'Technical details ' + (m.tech ? '▾' : '▸'),
+          onclick: function () { m.tech = !m.tech; render(); } }),
+        m.tech ? h('div', { class: 'kv2' }, tech.concat(rid)) : null,
+        m.tech ? h('div', { class: 'lab under', text: 'The process and its start time are what macOS showed. They identify the process that connected, not who controlled it.' }) : null));
+  }
+
+  function monBars(title, groups, empty) {
+    var max = 1;
+    groups.forEach(function (g) { max = Math.max(max, g.allowed + g.blocked + g.unknown); });
+    return h('div', {}, h('h3', { text: title }),
+      groups.length ? groups.map(function (g) {
+        var total = g.allowed + g.blocked + g.unknown;
+        function seg(cls, n2) { var s = h('i', { class: cls }); s.style.width = (n2 / total * 100) + '%'; return s; }
+        var bar = h('span', { class: 'hbar' }, seg('c-a', g.allowed), seg('c-b', g.blocked), seg('c-u', g.unknown));
+        bar.style.width = (total / max * 100) + '%';
+        return h(g.filter ? 'button' : 'div', { class: 'hb', type: g.filter ? 'button' : null,
+          'aria-label': g.label + ': ' + total, onclick: g.filter ? function () { applyFilter(g.filter); } : null },
+          h('span', { class: 'lbl', text: g.label }), h('span', { class: 'track' }, bar), h('span', { class: 'n', text: String(total) }));
+      }) : h('p', { class: 'note', text: empty }));
+  }
+  function monAnalysis() {
+    var a = monData().analysis;
+    return h('div', { class: 'agrid' },
+      monBars('By session', a.sessions, 'No requests in this period.'),
+      monBars('Why requests were blocked', a.reasons.map(function (g) {
+        return { label: reasonOf({ reason: g.label }).label, filter: g.filter, allowed: g.allowed, blocked: g.blocked, unknown: g.unknown };
+      }), 'No requests were blocked by the vault in this period.'),
+      monBars('By key', a.keys, 'No requests in this period.'),
+      monBars('Where each key went', a.pairs, 'No requests in this period.'));
+  }
+  function monReports() {
+    var d = monData();
+    return h('div', { class: 'mrows' },
+      h('div', { class: 'repnote', text: 'These reports come from tools running with the agent. They may be incomplete and are not vault decisions.' }),
+      d.reports.length ? d.reports.map(function (r) {
+        return h('div', { class: 'mrow ctl rep' },
+          h('span', { class: 't', text: when(r.ts) }),
+          h('span', { class: 'what plain', text: (r.reason || 'Reported').replace(/^./, function (c) { return c.toUpperCase(); }) }),
+          h('span', { class: 'why', text: 'Reported by agent' }),
+          h('span', { class: 'l2', text: (r.key && r.key !== '-' ? r.key + ' · ' : '') + (r.host && r.host !== '-' ? r.host + ' · ' : '') + (r.observer || 'agent-side tool') }));
+      }) : emptyBlock('No reports in this period', 'Reports from agent-side tools will appear here.'));
+  }
+  function monView() {
+    var m = state.mon, sel = m.sel ? findRow(m.sel) : null;
+    return h('div', { class: 'split' },
+      h('section', { class: 'list mon' }, monTop(),
+        m.view === 'an' ? monAnalysis() : m.view === 'rep' ? monReports()
+          : [h('div', { class: 'lh' }, h('span', { text: 'Recent requests' }),
+              h('span', { class: 'info', role: 'img', text: 'i', title: 'macOS identifies the process. Project names and reasons are supplied by the agent.',
+                'aria-label': 'macOS identifies the process. Project names and reasons are supplied by the agent.' })), monList()]),
+      sel && m.view === 'req' ? monPanel(sel) : null);
+  }
+
+  // ---- first-run set-up ---------------------------------------------------
+  // Shown instead of the main window until it has been gone through once.
+  // Every step can be skipped except connecting an agent: whether one is
+  // connected is what the helper observed, never what this page assumes.
+  var STEPS = ['Welcome', 'Approval', 'Connect an agent', 'Existing keys', 'Done'];
+  function inSetup() { return !!(state.setup && (state.setup.needed || state.wiz.replay)); }
+  function loadSetup() { return api('GET', '/api/setup').then(function (d) { state.setup = d; }); }
+  function wizGo(step) { state.wiz.step = step; state.wiz.msg = ''; render(); }
+  function wizFail(err) { state.wiz.busy = false; state.wiz.msg = err.message; render(); }
+
+  function wizApproval() {
+    state.wiz.busy = true; state.wiz.msg = 'Enter your administrator password in the system dialog.'; render();
+    api('POST', '/api/touch-id/enable').then(function () { return loadSetup(); }).then(function () {
+      state.wiz.busy = false; state.wiz.msg = ''; render();
+    }, wizFail);
+  }
+  function wizConnect(agent) {
+    state.wiz.busy = true; state.wiz.chosen = agent.id; state.wiz.msg = ''; render();
+    api('POST', '/api/setup/connect', { agent: agent.id }).then(function (d) {
+      state.setup = d.setup; state.wiz.busy = false;
+      state.wiz.msg = '';
+      render();
+    }, wizFail);
+  }
+  function wizDisconnect(agent) {
+    state.wiz.busy = true; state.wiz.chosen = ''; state.wiz.msg = ''; render();
+    api('POST', '/api/setup/disconnect', { agent: agent.id }).then(function (d) {
+      state.setup = d.setup; state.wiz.busy = false; lastShown = ''; render();
+    }, wizFail);
+  }
+  function wizScan() {
+    state.wiz.busy = true; state.wiz.msg = 'Looking through your home folder…'; render();
+    api('POST', '/api/setup/scan').then(function (d) {
+      var w = state.wiz;
+      w.busy = false; w.msg = ''; w.findings = d.findings; w.picked = {}; w.edits = {}; w.results = {}; w.left = [];
+      d.findings.forEach(function (f) {
+        w.edits[f.id] = { name: f.name, service: f.service, domains: f.domains.join(', ') };
+      });
+      render();
+    }, wizFail);
+  }
+  function wizImport() {
+    var w = state.wiz;
+    var queue = (w.findings || []).filter(function (f) { return w.picked[f.id] && w.results[f.id] !== 'Added'; });
+    if (!queue.length) { return; }
+    w.busy = true;
+    (function next() {
+      var f = queue.shift();
+      if (!f) { w.busy = false; w.msg = ''; loadKeys().then(render, render); return; }
+      var e = w.edits[f.id];
+      w.msg = 'Confirm with Touch ID or your Mac password to add ' + e.name + '.';
+      w.results[f.id] = 'Waiting for you…';
+      render();
+      api('POST', '/api/setup/import/' + encodeURIComponent(f.id), {
+        name: e.name.trim(), service_type: e.service.trim().toLowerCase(),
+        allowed_domains: e.domains.split(',').map(function (x) { return x.trim(); }).filter(Boolean)
+      }).then(function (d) {
+        w.results[f.id] = d.pending ? 'Approved; still being applied' : 'Added';
+        if (d.still_in && w.left.indexOf(d.still_in) < 0) { w.left.push(d.still_in); }
+        next();
+      }, function (err) {
+        w.results[f.id] = err.message;
+        if (err.status === 403 || err.status === 428) { queue.length = 0; }   // declined: do not keep prompting
+        next();
+      });
+    }());
+  }
+  function wizFinish() {
+    if (!state.setup.needed) { state.wiz.replay = false; state.wiz.step = 0; lastShown = ''; render(); return; }
+    state.wiz.busy = true; render();
+    api('POST', '/api/setup/finish').then(function (d) {
+      state.setup = d.setup; state.wiz.busy = false; lastShown = '';
+      return refresh();
+    }, wizFail);
+  }
+
+  function spinner() { return h('span', { class: 'spin', 'aria-hidden': 'true' }); }
+  // What the human does while the app waits, per agent: [text, command, text after].
+  var HOW = {
+    'claude-code': { start: [['Open Terminal'], ['Type', 'claude', 'and press Return']],
+      restart: [['In that session, type', '/exit'], ['Run', 'claude -c', '— it reopens the same conversation']] },
+    'codex': { start: [['Open Terminal'], ['Type', 'codex', 'and press Return']],
+      restart: [['In that session, type', '/quit'], ['Run', 'codex resume --last', '— it reopens the same conversation']] },
+    'cursor': { start: [['Quit Cursor (⌘Q)'], ['Open Cursor again and start a new chat']],
+      restart: [['Quit Cursor (⌘Q)'], ['Open Cursor again']] }
+  };
+  function copyButton(text) {
+    var b = h('button', { class: 'copy', type: 'button', text: 'Copy', 'aria-label': 'Copy ' + text, onclick: function () {
+      if (navigator.clipboard) { navigator.clipboard.writeText(text).then(function () { b.textContent = 'Copied'; }, function () {}); }
+    } });
+    return b;
+  }
+  function howSteps(list) {
+    return h('ol', { class: 'how-steps' }, list.map(function (x) {
+      return h('li', {}, h('span', { text: x[0] + (x[1] ? ' ' : '') }),
+        x[1] ? h('code', { text: x[1] }) : null,
+        x[1] && x[1].charAt(0) !== '/' ? copyButton(x[1]) : null,
+        x[2] ? h('span', { text: ' ' + x[2] }) : null);
+    }));
+  }
+  // Sessions opened before the agent was set up: the only sessions ever listed.
+  function restartBox(a) {
+    var old = a.old_sessions || [];
+    if (!old.length) { return null; }
+    return h('div', { class: 'restart' },
+      h('b', { text: 'Sessions to restart' }),
+      h('p', { text: 'These sessions started before setup, so vault keys aren’t available in them yet.' }),
+      h('ul', {}, old.map(function (x) {
+        return h('li', {}, h('span', { class: 'mono wrap grow', text: x.folder || 'Unknown folder' }),
+          h('span', { class: 'note nowrap', text: 'Opened ' + when(x.started) }),
+          h('span', { class: 'act', text: 'Restart to use vault' }));
+      })),
+      h('div', { class: 'how' }, h('b', { text: 'How to restart a session' }), howSteps((HOW[a.id] || HOW.codex).restart)));
+  }
+  function attention() {
+    var agents = (state.setup && state.setup.agents) || [], old = 0, waiting = 0, names = [];
+    agents.forEach(function (a) {
+      var n = (a.old_sessions || []).length;
+      old += n;
+      if (n) { names.push(a.label); }
+      if (a.installed && a.configured && !a.connected) { waiting += 1; }
+    });
+    return { old: old, waiting: waiting, label: names.length === 1 ? names[0] + ' ' : '' };
+  }
+  function agentRow(a) {
+    var w = state.wiz, working = w.busy && w.chosen === a.id;
+    var waiting = a.installed && a.configured && !a.connected && !working;
+    function head(status, cls, sub, right) {
+      return h('div', { class: 'wiz-row' },
+        h('div', { class: 'wiz-row-text' }, h('strong', { text: a.label }),
+          h('span', { class: cls, text: status }), sub ? h('span', { class: 'muted sub', text: sub }) : null),
+        right);
+    }
+    if (!a.installed) {
+      return h('div', { class: 'wiz-agent off' }, head(a.label + ' isn’t installed on this Mac.', 'muted', '',
+        h('button', { class: 'btn', type: 'button', disabled: w.busy, text: 'Check again',
+          onclick: function () { loadSetup().then(render, wizFail); } })));
+    }
+    if (working) {
+      return h('div', { class: 'wiz-agent open' }, head('Setting up ' + a.label + '…', 'muted', '', spinner()));
+    }
+    if (a.connected) {
+      return h('div', { class: 'wiz-agent' },
+        head(a.label + ' is set up.', 'ok', 'New sessions use Agent Keychain automatically in any project.',
+          h('span', { class: 'badge ok', text: '✓ Set up' })),
+        restartBox(a),
+        inSetup() ? null : h('button', { class: 'link', type: 'button', disabled: w.busy, text: 'Remove from ' + a.label,
+          onclick: function () { wizDisconnect(a); } }));
+    }
+    if (waiting) {
+      return h('div', { class: 'wiz-agent open' },
+        head(a.label + ' was added. One thing left to do:', 'muted', '', null),
+        howSteps((HOW[a.id] || HOW.codex).start),
+        h('div', { class: 'waiting' }, spinner(),
+          h('span', { class: 'grow', text: 'Waiting for a new ' + a.label + ' session… This page continues by itself.' }),
+          h('button', { class: 'btn', type: 'button', disabled: w.busy, text: 'Cancel',
+            'aria-label': 'Cancel setting up ' + a.label, onclick: function () { wizDisconnect(a); } })),
+        h('p', { class: 'note cancel-note', text: 'Cancel removes Agent Keychain from ' + a.label + ' again.' }));
+    }
+    return h('div', { class: 'wiz-agent' }, head('Not set up', 'muted', 'New sessions won’t use Agent Keychain yet.',
+      h('button', { class: 'btn' + (state.setup && state.setup.connected ? '' : ' primary'), type: 'button', disabled: w.busy, text: 'Set up ' + a.label,
+        onclick: function () { wizConnect(a); } })));
+  }
+  var GRANT_NOTE = 'Setting up an agent does not grant access to keys. Each request follows the key’s rules and approval setting.';
+  function agentsView() {
+    var s = state.setup || { agents: [] };
+    return h('section', { class: 'list' },
+      h('div', { class: 'bar' }, h('h1', { class: 'grow', text: 'Agents' })),
+      h('div', { class: 'agents-page' },
+        h('p', { class: 'muted', text: 'Set up each agent once. New sessions in any project use Agent Keychain. Key requests still follow each key’s rules and approval setting.' }),
+        h('div', { class: 'wiz-agents' }, s.agents.map(agentRow)),
+        state.wiz.msg ? h('p', { class: 'error', role: 'status', text: state.wiz.msg }) : null));
+  }
+  function restartNotice() {
+    var n = attention();
+    if (!n.old) { return null; }
+    return h('div', { class: 'notice', role: 'status' }, h('span', { class: 'dot', 'aria-hidden': 'true' }),
+      h('span', { text: plural(n.old, n.label + 'session') + (n.old === 1 ? ' needs' : ' need') + ' restarting to use vault keys.' }),
+      h('button', { class: 'link', type: 'button', text: 'View in Agents', onclick: function () { state.tab = 'agents'; render(); } }));
+  }
+  function findingRow(f) {
+    var w = state.wiz, e = w.edits[f.id], result = w.results[f.id];
+    function field(key, cls, placeholder) {
+      return h('input', { class: 'field ' + cls, type: 'text', value: e[key], placeholder: placeholder,
+        spellcheck: 'false', disabled: result === 'Added', 'aria-label': placeholder + ' for ' + f.key,
+        oninput: function (ev) { e[key] = ev.target.value; } });
+    }
+    return h('div', { class: 'wiz-find' },
+      h('input', { type: 'checkbox', checked: !!w.picked[f.id], disabled: w.busy || result === 'Added' || f.exists,
+        'aria-label': 'Add ' + f.key,
+        onchange: function (ev) { w.picked[f.id] = ev.target.checked; render(); } }),
+      h('div', { class: 'wiz-find-main' },
+        h('div', { class: 'wiz-find-head' },
+          h('strong', { class: 'mono', text: f.key }),
+          h('span', { class: 'muted', text: f.source })),
+        h('div', { class: 'wiz-find-fields' },
+          field('name', 'mono', 'name'), field('service', '', 'service'), field('domains', 'mono', 'allowed domain')),
+        f.exists && !result ? h('span', { class: 'note', text: 'A key with this name is already in the vault.' }) : null,
+        result ? h('span', { class: result === 'Added' ? 'note ok' : 'note', text: result }) : null));
+  }
+
+  var wizNav = { back: null, forward: null };
+  var wizShown = -1;
+  function setupView() {
+    var w = state.wiz, s = state.setup, body = [];
+    var title = '', lead = '', back = null, skip = null, primary = null, forward = null;
+    function to(step) { return function () { wizGo(step); }; }
+    if (w.step === 0) {
+      title = 'Welcome to Agent Keychain';
+      lead = 'Store API keys in a separate vault on this Mac. Agents can request approved uses of vault keys without reading their values, and you can see every request they make.';
+      body.push(h('p', { class: 'wiz-status ' + (s.helper.answering ? 'ok' : 'error') },
+        h('span', { class: 'dot ' + (s.helper.answering ? 'ok' : ''), 'aria-hidden': 'true' }),
+        h('span', { text: s.helper.answering ? 'The vault is running.' : 'The vault is not answering. Run the installer again, then reopen this app.' })));
+      if (s.helper.answering) { forward = to(1); }
+      primary = { text: 'Get Started', fn: to(1), disabled: !s.helper.answering };
+    } else if (w.step === 1) {
+      title = 'Approve changes yourself';
+      lead = 'Adding a key, or loosening how one may be used, has to be confirmed by you with Touch ID or your Mac password. An agent cannot do that for you.';
+      back = to(0); forward = to(2);
+      if (s.approval.enabled) {
+        body.push(h('p', { class: 'wiz-status ok' }, h('span', { class: 'dot ok', 'aria-hidden': 'true' }), h('span', { text: 'Approval is set up on this Mac.' })));
+        primary = { text: 'Continue', fn: to(2) };
+      } else if (!s.approval.supported) {
+        body.push(h('p', { class: 'note', text: s.approval.reason || 'Not available on this Mac.' }));
+        primary = { text: 'Continue', fn: to(2) };
+      } else {
+        body.push(h('p', { class: 'note', text: 'Setting this up asks for your administrator password once.' }));
+        skip = to(2);
+        primary = { text: 'Set Up', fn: wizApproval };
+      }
+    } else if (w.step === 2) {
+      title = 'Set up your AI agent';
+      lead = 'Set up an agent once on this Mac. Every new session uses Agent Keychain automatically, in any project.';
+      body.push(h('div', { class: 'wiz-agents' }, s.agents.map(agentRow)));
+      body.push(h('p', { class: 'note', text: GRANT_NOTE }));
+      back = to(1);
+      if (s.connected) { forward = to(3); }
+      primary = { text: 'Continue', fn: to(3), disabled: !s.connected };
+    } else if (w.step === 3) {
+      title = 'Bring in keys you already have';
+      lead = 'Agent Keychain can look for keys in your shell start-up files and in .env files under your home folder. You choose which ones to add. Their values are never shown.';
+      back = to(2); forward = to(4);
+      var picked = (w.findings || []).filter(function (f) { return w.picked[f.id] && w.results[f.id] !== 'Added'; }).length;
+      if (w.findings === null) {
+        body.push(h('p', { class: 'note', text: 'macOS may ask whether this app may look in Documents, Desktop or Downloads.' }));
+        if (s.approval.supported && !s.approval.enabled) {
+          body.push(h('p', { class: 'note', text: 'Before adding keys, you’ll set up approval and confirm each key.' }));
+        }
+        skip = to(4);
+        primary = { text: 'Search This Mac', fn: wizScan };
+      } else if (!w.findings.length) {
+        body.push(h('p', { class: 'note', text: 'No keys were found in the usual places. You can add keys by hand later.' }));
+        primary = { text: 'Continue', fn: to(4) };
+      } else {
+        body.push(h('div', { class: 'wiz-list' }, w.findings.map(findingRow)));
+        if (!w.left.length) {
+          body.push(h('p', { class: 'note', text: 'Imported keys may still exist in their original files. Remove those copies before relying on the vault.' }));
+        }
+        if (w.left.length) {
+          body.push(h('p', { class: 'error', text: 'The keys you added are still in ' + w.left.join(', ') + '. An agent can read them there. Remove them from those files, and replace them at the service if an agent may already have seen them.' }));
+        }
+        if (picked) { skip = to(4); primary = { text: 'Add ' + plural(picked, 'Key'), fn: wizImport }; }
+        else { primary = { text: 'Continue', fn: to(4) }; }
+      }
+    } else {
+      title = 'You are set';
+      lead = 'Keys you add appear under Keys. Every request an agent makes with them appears under Monitoring, including the ones that were refused.';
+      var note = attention(), added = Object.keys(w.results).filter(function (k) { return w.results[k] === 'Added'; }).length;
+      var lines = s.agents.filter(function (a) { return a.connected; }).map(function (a) { return [true, a.label + ' verified']; });
+      lines.push([added > 0, added ? plural(added, 'key') + ' added' : 'No keys added yet. Add one under Keys.']);
+      if (note.old) { lines.push([false, plural(note.old, 'older session') + ' to restart (see Agents)']); }
+      body.push(h('div', { class: 'summary' }, lines.map(function (x) {
+        return h('div', {}, h('span', { class: 'dot ' + (x[0] ? 'ok' : ''), 'aria-hidden': 'true' }), h('span', { text: x[1] }));
+      })));
+      back = to(3);
+      primary = { text: 'Open Agent Keychain', fn: wizFinish };
+    }
+    if (w.busy) { back = null; forward = null; }
+    wizNav = { back: back, forward: forward };
+
+    var icon = document.querySelector('.brand svg').cloneNode(true);
+    var dots = STEPS.map(function (name, i) {
+      return h('span', { class: 'wiz-dot' + (i === w.step ? ' on' : i < w.step ? ' past' : '') });
+    });
+    var entering = wizShown !== w.step;
+    wizShown = w.step;
+    return h('section', { class: 'wiz', 'aria-label': 'Set-up' },
+      h('div', { class: 'wiz-card' },
+        h('div', { class: 'wiz-pane' + (entering ? ' enter' : '') },
+          h('div', { class: 'wiz-icon', 'aria-hidden': 'true' }, icon),
+          h('h1', { text: title }),
+          h('p', { class: 'wiz-lead', text: lead }),
+          h('div', { class: 'wiz-body' }, body),
+          w.msg ? h('p', { class: 'note wiz-msg', role: 'status', text: w.msg }) : null),
+        h('div', { class: 'wiz-foot' },
+          h('div', { class: 'wiz-foot-side' },
+            h('button', { class: 'btn ghost' + (w.step ? '' : ' unseen'), type: 'button', text: '‹  Back', disabled: !back,
+              onclick: back || function () {} })),
+          h('div', { class: 'wiz-dots', role: 'img', 'aria-label': 'Step ' + (w.step + 1) + ' of ' + STEPS.length + ': ' + STEPS[w.step] }, dots),
+          h('div', { class: 'wiz-foot-side end' },
+            skip ? h('button', { class: 'btn ghost', type: 'button', text: 'Later', disabled: w.busy, onclick: skip }) : null,
+            h('button', { class: 'btn primary', type: 'button', text: primary.text + (primary.fn === wizFinish ? '' : '  ›'),
+              disabled: w.busy || !!primary.disabled, onclick: primary.fn })))));
   }
 
   function render() {
+    document.querySelector('.app').classList.toggle('in-setup', inSetup() && !state.fatal);
+    if (inSetup() && !state.fatal) { main.textContent = ''; main.appendChild(setupView()); return; }
     document.getElementById('tab-keys').setAttribute('aria-pressed', state.tab === 'keys' ? 'true' : 'false');
     document.getElementById('tab-mon').setAttribute('aria-pressed', state.tab === 'mon' ? 'true' : 'false');
-    document.getElementById('count-keys').textContent = state.fatal ? '' : String(state.keys.length);
-    var blocked = state.keys.reduce(function (n, k) { return n + k.blocked; }, 0);
-    document.getElementById('count-blocked').textContent = blocked ? String(blocked) : '';
+    document.getElementById('tab-agents').setAttribute('aria-pressed', state.tab === 'agents' ? 'true' : 'false');
+    var need = attention(), badge = document.getElementById('count-agents');
+    badge.textContent = need.old + need.waiting ? String(need.old + need.waiting) : '';
+    badge.className = 'count warn';
     var foot = document.getElementById('side-foot');
     foot.textContent = '';
     if (state.info) {
       foot.appendChild(document.createTextNode(state.info.backend + ' · Local only'));
       foot.appendChild(h('br'));
       foot.appendChild(document.createTextNode((state.info.read_only ? 'Read-only · ' : '') + 'v' + state.info.version));
+      if (state.setup) {
+        foot.appendChild(h('br'));
+        foot.appendChild(h('button', { class: 'link', type: 'button', text: 'Set-up guide',
+          onclick: function () { state.wiz.replay = true; state.wiz.step = 0; state.wiz.msg = ''; render(); } }));
+      }
     }
     main.textContent = '';
     if (state.fatal) { main.appendChild(emptyBlock('Not connected', state.fatal)); return; }
+    var old = state.tab === 'keys' ? restartNotice() : null;
+    if (old) { main.appendChild(old); }
     var bar = pendingBar();
     if (bar) { main.appendChild(bar); }
-    main.appendChild(state.tab === 'keys' ? keysView() : monView());
+    main.appendChild(state.tab === 'keys' ? keysView() : state.tab === 'agents' ? agentsView() : monView());
   }
 
   function typing() {
@@ -571,8 +1153,18 @@
     return !!el && main.contains(el) && (el.tagName === 'INPUT' || el.tagName === 'SELECT');
   }
 
+  document.addEventListener('keydown', function (ev) {
+    // the set-up steps also turn with the arrow keys, wherever turning is allowed
+    if (!inSetup() || state.fatal || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
+    var el = document.activeElement;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA')) { return; }
+    if (ev.key === 'ArrowLeft' && wizNav.back) { ev.preventDefault(); wizNav.back(); }
+    if (ev.key === 'ArrowRight' && wizNav.forward) { ev.preventDefault(); wizNav.forward(); }
+  });
+
   document.getElementById('tab-keys').addEventListener('click', function () { state.tab = 'keys'; render(); });
   document.getElementById('tab-mon').addEventListener('click', function () { state.tab = 'mon'; render(); });
+  document.getElementById('tab-agents').addEventListener('click', function () { state.tab = 'agents'; state.wiz.msg = ''; render(); });
 
   if (!token) {
     state.fatal = 'This window is not signed in. Start the app with: agent-keychain ui';
@@ -595,6 +1187,12 @@
   setInterval(function () {
     // Only a rejected token is final; an unreachable server is retried.
     if (state.signedOut || state.busy || state.panel === 'add' || typing() || document.hidden) { return; }
+    if (inSetup()) { return; }
     if (state.info) { refresh(); } else { start(); }
   }, 5000);
+  setInterval(function () {
+    // while the human restarts their agent, watch for the vault to see it
+    if (!inSetup() || state.wiz.step !== 2 || state.wiz.busy || state.signedOut) { return; }
+    loadSetup().then(renderIfChanged, function () {});
+  }, 2000);
 }());

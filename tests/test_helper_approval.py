@@ -297,3 +297,28 @@ def test_worker_refuses_a_rotated_credential_under_an_old_approval(tmp_path, mon
     raw = process_pool.run_isolated_request("gh", "https://api.github.com/user", "GET", "", expected_version=version)
     out = _json.loads(raw)
     assert out["success"] is False and "changed after approval" in out["error"]
+
+
+def test_an_approval_nobody_is_waiting_for_cannot_be_given_late(daemon, tmp_path, monkeypatch):
+    """The request gave up. A signature arriving afterwards must not open the
+    key for a request nobody is making."""
+    from agent_keychain.helper import service as helper_service
+    monkeypatch.setattr(helper_service, "APPROVAL_WAIT", 0.6)
+    daemon.client(as_root=True).call("store", name="gh", secret="ghp_" + "L" * 36, service_type="github",
+                                     require_approval=True)
+    approver = _enroll(daemon, tmp_path)
+    user = daemon.client()
+    result = {}
+    t = threading.Thread(target=lambda: result.update(text=user.http_request("gh", "https://api.github.com/user", "GET", "")))
+    t.start()
+    challenge = _wait_pending(user)[0]
+    assert challenge["kind"] == "window"
+    t.join(10)
+    assert "cancelled" in result["text"] and "nothing was sent" in result["text"]
+    assert user.call("pending_approvals") == []
+    with pytest.raises(HelperError) as exc:
+        _approve(daemon, approver, challenge)
+    assert exc.value.code == "not_pending"
+    assert not user.call("get", name="gh").get("grant_until")
+    reasons = [e.get("reason", "") for e in user.call("audit", limit=0)]
+    assert any("no longer wanted" in r for r in reasons)

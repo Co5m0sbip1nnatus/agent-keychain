@@ -25,7 +25,7 @@ REQUEST_DEADLINE = 600                    # seconds, long streams included
 # Operations. The authorization table in authz.py decides who may call each.
 OPS = {
     "hello", "list", "get", "fingerprints_count", "lookup_by_fingerprint",
-    "http_request", "redact", "is_surrogate", "alert", "observe",
+    "http_request", "redact", "is_surrogate", "alert", "observe", "announce", "connections",
     "audit", "audit_summary", "alerts", "ack_alerts", "keys", "revoke_key", "revoke",
     "store", "delete", "rotate", "grant", "set_scope", "allow_domain", "set_budget", "set_disabled",
     "issue_surrogate", "backfill",

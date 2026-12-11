@@ -210,6 +210,29 @@ def is_use(event: dict) -> bool:
     return not (event.get("reported") or event.get("control") or event.get("note"))
 
 
+def last_matching(predicate, limit: int) -> list:
+    """The newest ``limit`` events for which ``predicate`` holds, oldest
+    first. One pass, and never more than ``limit`` events held: for small
+    questions asked often of a log that may be very long."""
+    from collections import deque
+    kept: deque = deque(maxlen=max(1, limit))
+    try:
+        with open(audit_path(), "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and predicate(event):
+                    kept.append(event)
+    except OSError:
+        return []
+    return list(kept)
+
+
 def process_label(path) -> str:
     """Short name for an executable path in a process chain. The last path
     component is usually it; when that is only a version ("2.1.339", as in

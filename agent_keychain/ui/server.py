@@ -52,7 +52,7 @@ _MAX_SECRET = 8192
 # read-only: they grant nothing by themselves. Making a key stricter is open
 # to the owner's account anyway, and everything else they do is carried out by
 # the helper only after it has verified a Touch ID signature.
-_APPROVAL_PATH = re.compile(r"^/api/(keys/[^/]+/approval|approvals/[^/]+/(approve|deny)|touch-id/enable)$")
+_APPROVAL_PATH = re.compile(r"^/api/(keys/[^/]+/approval|approvals/[^/]+/(approve|deny)|touch-id/enable|setup/[a-z]+(/[0-9a-f]+)?)$")
 _NOT_SET_UP = 428      # "set approval up first": the page does that, then repeats the request
 _LATE_MARGIN = 3       # seconds before the asker's wait ends after which an approval is no longer submitted
 _UI_MODES = {"off": "quiet", "window": "window", "per-request": "per-request"}
@@ -115,6 +115,17 @@ class UiConfig:
     # Performs one helper operation as root after the human has answered the
     # system's administrator prompt; used once, to enroll this Mac's Touch ID.
     root_call: Optional[Callable] = None
+    # First-run set-up (helper mode). ``setup_state`` is the file that says
+    # it has been gone through; None = no first-run flow. The rest can be
+    # replaced in tests.
+    setup_state: Optional[str] = None
+    setup_home: Optional[str] = None
+    connect_agent: Optional[Callable] = None
+    disconnect_agent: Optional[Callable] = None
+    find_keys: Optional[Callable] = None
+    list_sessions: Optional[Callable] = None     # tests: the agent sessions open right now
+    list_processes: Optional[Callable] = None    # tests: this account's processes
+    events_cap: int = 5000                       # most events events_reader returns (the helper's MAX_AUDIT_EVENTS)
 
 
 CFG = web.AppKey("cfg", UiConfig)
@@ -568,6 +579,49 @@ async def api_keys(request: web.Request) -> web.Response:
     return web.json_response({"keys": await asyncio.to_thread(work)})
 
 
+def _checked_key_fields(body: dict):
+    """(name, service_type, domains) or a 400 response."""
+    name = body.get("name")
+    service_type = body.get("service_type")
+    if not isinstance(name, str) or not _NAME_RE.match(name):
+        return _err(400, "Name: letters, digits, dot, dash or underscore, up to 64 characters.")
+    if not isinstance(service_type, str) or not _TYPE_RE.match(service_type.strip().lower()):
+        return _err(400, "Service: a short lower-case name such as github or openai.")
+    service_type = service_type.strip().lower()
+    domains = _parse_domains(body.get("allowed_domains"))
+    if domains is None:
+        return _err(400, "Allowed domain: plain host names only, such as api.github.com.")
+    if not domains:
+        domains = infer_domains(service_type)
+    if not domains:
+        return _err(400, f"No default domain is known for '{service_type}'. Enter the domain this key may be sent to.")
+    return name, service_type, domains
+
+
+def _store_new_key(request: web.Request, name: str, secret: str, service_type: str, domains: list):
+    """Store a key that does not exist yet. Returns its public form, or None
+    if the name is taken."""
+    cfg: UiConfig = request.app[CFG]
+    vault = _vault(request)
+    if cfg.helper_factory is not None:
+        # Helper mode: registering a key is the helper's to do, and it does
+        # it only for a human. The secret goes to the helper with the
+        # request; what the human is shown and signs names the key, its
+        # service and its domains, never the value.
+        if vault.get(name) is not None:
+            return None
+        _approved_change(cfg, "store", {"name": name, "secret": secret, "service_type": service_type,
+                                        "allowed_domains": domains}, None)
+        vault.reload()
+        return _public_key(vault.get(name), {})
+    with vault.locked():
+        vault.reload()
+        if vault.get(name) is not None:
+            return None
+        vault.store(name, secret, service_type, allowed_domains=domains)
+    return _public_key(vault.get(name), {})
+
+
 async def api_add_key(request: web.Request) -> web.Response:
     body = await _json_body(request)
     name = body.get("name")
@@ -589,28 +643,8 @@ async def api_add_key(request: web.Request) -> web.Response:
         return _err(400, f"No default domain is known for '{service_type}'. Enter the domain this key may be sent to.")
 
     cfg: UiConfig = request.app[CFG]
-
-    def work():
-        vault = _vault(request)
-        if cfg.helper_factory is not None:
-            # Helper mode: registering a key is the helper's to do, and it does
-            # it only for a human. The secret goes to the helper with the
-            # request; what the human is shown and signs names the key, its
-            # service and its domains, never the value.
-            if vault.get(name) is not None:
-                return None
-            _approved_change(cfg, "store", {"name": name, "secret": secret, "service_type": service_type,
-                                            "allowed_domains": domains}, None)
-            vault.reload()
-            return _public_key(vault.get(name), {})
-        with vault.locked():
-            vault.reload()
-            if vault.get(name) is not None:
-                return None
-            vault.store(name, secret, service_type, allowed_domains=domains)
-        return _public_key(vault.get(name), {})
     try:
-        created = await asyncio.to_thread(work)
+        created = await asyncio.to_thread(_store_new_key, request, name, secret, service_type, domains)
     except _StillApplying:
         return _still_applying()
     except _UiError as exc:
@@ -711,6 +745,202 @@ async def api_events(request: web.Request) -> web.Response:
     return web.json_response(await asyncio.to_thread(work))
 
 
+async def api_monitor(request: web.Request) -> web.Response:
+    """The Monitoring page for one set of filters (see ui/monitor.py)."""
+    from agent_keychain.ui import monitor, setup
+    cfg: UiConfig = request.app[CFG]
+    query = request.query
+
+    def number(name):
+        raw = query.get(name)
+        if raw in (None, ""):
+            return None
+        value = float(raw)
+        if value != value or abs(value) > 1e12:
+            raise ValueError(name)
+        return value
+    try:
+        since, until = number("from"), number("to")
+        limit = int(query.get("limit", "200"))
+    except ValueError:
+        return _err(400, "from, to and limit must be numbers")
+    res = query.get("result", "")
+    if res not in ("",) + monitor.RESULTS:
+        return _err(400, "unknown result")
+
+    def work():
+        live = set()
+        try:
+            for pid, _ppid, _tty, started, exe in (cfg.list_processes or setup._processes)():
+                agent = setup.observed_agent({"exe": exe})
+                if agent is not None and started:
+                    live.add(f"{agent.id}:{pid}:{monitor._epoch(started)}")
+        except Exception:
+            live = set()
+        events = _all_events(cfg)
+        # the helper answers with its newest events only; say so rather than call that "all"
+        partial = cfg.events_reader is not None and len(events) >= cfg.events_cap
+        return monitor.view(events, partial=partial, rng=query.get("range", "7d"), key=query.get("key", "")[:200],
+                            session_id=query.get("session", "")[:200], res=res, q=query.get("q", "")[:200],
+                            since=since, until=until, limit=limit, live=live)
+    return web.json_response(await asyncio.to_thread(work))
+
+
+# --- first-run set-up ------------------------------------------------------------------
+
+FINDINGS = web.AppKey("findings", dict)
+
+
+def _setup_view(cfg: UiConfig) -> dict:
+    from agent_keychain.ui import setup
+    answering, connections = False, []
+    if cfg.helper_factory is not None:
+        try:
+            connections = cfg.helper_factory().call("connections") or []
+            answering = True
+        except Exception:
+            answering = False
+    since = setup.registrations(cfg.setup_state) if cfg.setup_state is not None else {}
+    agents = setup.status(connections, cfg.setup_home, since)
+    done = cfg.setup_state is None or setup.finished(cfg.setup_state)
+    # Only the exceptions are shown: sessions of a set-up agent that were opened
+    # too early to use the vault. One opened a moment ago is still starting.
+    settled = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 20))
+    old: dict = {}
+    for row in (cfg.list_sessions or setup.sessions)(connections, cfg.setup_home):
+        if not row["connected"] and row["started"] and row["started"] < settled:
+            old.setdefault(row["agent"], []).append({"folder": row["folder"], "started": row["started"]})
+    for a in agents:
+        a["old_sessions"] = old.get(a["id"], []) if a["connected"] else []
+    return {"needed": not done, "helper": {"answering": answering}, "approval": _touch_id(cfg),
+            "agents": agents, "connected": any(a["connected"] for a in agents)}
+
+
+async def api_setup(request: web.Request) -> web.Response:
+    cfg: UiConfig = request.app[CFG]
+    return web.json_response(await asyncio.to_thread(_setup_view, cfg))
+
+
+async def api_setup_connect(request: web.Request) -> web.Response:
+    """Register our MCP server with the chosen agent. Whether the agent then
+    really connects is not taken from this answer: the helper has to see it."""
+    from agent_keychain.ui import setup
+    cfg: UiConfig = request.app[CFG]
+    body = await _json_body(request)
+    agent = body.get("agent")
+    if not isinstance(agent, str):
+        return _err(400, "Choose an agent.")
+
+    def work():
+        connect = cfg.connect_agent or (lambda a: setup.connect(a, cfg.setup_home, install_hook=_install_hook))
+        if cfg.setup_state is not None and agent in setup._BY_ID:
+            setup.note_registration(cfg.setup_state, agent)     # before: what it starts now must count
+        return connect(agent)
+    try:
+        result = await asyncio.to_thread(work)
+    except setup.SetupError as exc:
+        known = setup._BY_ID.get(agent)
+        return web.json_response({"error": str(exc), "manual": setup.manual_instructions(known) if known else ""},
+                                 status=409)
+    return web.json_response({"result": result, "setup": await asyncio.to_thread(_setup_view, cfg)})
+
+
+async def api_setup_disconnect(request: web.Request) -> web.Response:
+    """Undo a registration: what Cancel does while an agent is still unverified,
+    and Remove afterwards."""
+    from agent_keychain.ui import setup
+    cfg: UiConfig = request.app[CFG]
+    body = await _json_body(request)
+    agent = body.get("agent")
+    if not isinstance(agent, str):
+        return _err(400, "Choose an agent.")
+    try:
+        result = await asyncio.to_thread(cfg.disconnect_agent or (lambda a: setup.disconnect(a, cfg.setup_home)), agent)
+    except setup.SetupError as exc:
+        return _err(409, str(exc))
+    return web.json_response({"result": result, "setup": await asyncio.to_thread(_setup_view, cfg)})
+
+
+def _install_hook() -> None:
+    import contextlib
+    import io
+    from agent_keychain import cli
+    with contextlib.redirect_stdout(io.StringIO()):
+        cli.cmd_install(None)
+
+
+async def api_setup_scan(request: web.Request) -> web.Response:
+    """Look for keys in the usual places. The page is told where each one is
+    and what it is called; the values stay here until one is chosen."""
+    from agent_keychain.ui import setup
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        found = (cfg.find_keys or (lambda: setup.find_keys(cfg.setup_home)))()
+        vault = _vault(request)
+        vault.reload()
+        rows = [f.public(infer_domains(f.service) if f.service else [], vault.get(f.name) is not None) for f in found]
+        return {f.id: f for f in found}, rows
+    try:
+        kept, rows = await asyncio.to_thread(work)
+    except Exception as exc:
+        return _err(502, f"The search could not be completed ({type(exc).__name__}).")
+    request.app[FINDINGS].clear()
+    request.app[FINDINGS].update(kept)
+    return web.json_response({"findings": rows})
+
+
+async def api_setup_import(request: web.Request) -> web.Response:
+    """Store one found key under the name, service and domains the human
+    settled on. In helper mode this is a change like any other: approved by
+    the human, signed, carried out by the helper."""
+    cfg: UiConfig = request.app[CFG]
+    finding = request.app[FINDINGS].get(request.match_info["id"])
+    if finding is None:
+        return _err(404, "That search result is gone. Search again.")
+    checked = _checked_key_fields(await _json_body(request))
+    if isinstance(checked, web.Response):
+        return checked
+    name, service_type, domains = checked
+    secret = finding.value.strip()
+    if not secret or len(secret) > _MAX_SECRET:
+        return _err(400, "That value cannot be stored as a key.")
+    try:
+        created = await asyncio.to_thread(_store_new_key, request, name, secret, service_type, domains)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    if created is None:
+        return _err(409, f"A key named '{name}' already exists.")
+    request.app[FINDINGS].pop(finding.id, None)
+    # the copy that was found is still where it was: say so, every time
+    return web.json_response({"key": created, "still_in": finding.source}, status=201)
+
+
+async def api_setup_finish(request: web.Request) -> web.Response:
+    """Leave the first-run flow. Everything in it can be skipped except
+    one thing: without an agent connected there is nothing to protect."""
+    from agent_keychain.ui import setup
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        view = _setup_view(cfg)
+        if cfg.setup_state is not None and not view["connected"]:
+            raise _UiError(409, "Connect an AI agent first. This step cannot be skipped.")
+        if cfg.setup_state is not None:
+            setup.mark_finished(cfg.setup_state)
+        return _setup_view(cfg)
+    try:
+        view = await asyncio.to_thread(work)
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    request.app[FINDINGS].clear()
+    return web.json_response({"setup": view})
+
+
 def create_app(cfg: UiConfig) -> web.Application:
     app = web.Application(middlewares=[_guard], client_max_size=64 * 1024)
     app[CFG] = cfg
@@ -725,7 +955,20 @@ def create_app(cfg: UiConfig) -> web.Application:
     app.router.add_post("/api/approvals/{id}/{decision:approve|deny}", api_decide)
     app.router.add_delete("/api/keys/{name}", api_delete_key)
     app.router.add_get("/api/events", api_events)
+    app[FINDINGS] = {}
+    app.router.add_get("/api/setup", api_setup)
+    app.router.add_get("/api/monitor", api_monitor)
+    app.router.add_post("/api/setup/connect", api_setup_connect)
+    app.router.add_post("/api/setup/disconnect", api_setup_disconnect)
+    app.router.add_post("/api/setup/scan", api_setup_scan)
+    app.router.add_post("/api/setup/import/{id}", api_setup_import)
+    app.router.add_post("/api/setup/finish", api_setup_finish)
     return app
+
+
+def _setup_state_path() -> str:
+    from agent_keychain.ui import setup
+    return setup.state_path()
 
 
 def _default_config(port: int) -> UiConfig:
@@ -740,6 +983,7 @@ def _default_config(port: int) -> UiConfig:
             # found from the helper's approver list and the root-owned key directory, never from a file here
             approver_loader=lambda: touch_id.device(helper_client.HelperClient.from_config()),
             root_call=touch_id.gui_root_call,
+            setup_state=_setup_state_path(),
             events_reader=lambda: helper_client.HelperClient.from_config().call("audit", limit=0),
             token=token, allowed_hosts=hosts, backend_label="Helper account",
             vault_factory=lambda: VaultProxy(helper_client.HelperClient.from_config()))

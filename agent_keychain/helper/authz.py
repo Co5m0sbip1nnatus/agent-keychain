@@ -32,6 +32,10 @@ USER_OPS = {
     # a client-side observation (the hook blocked a command, the CLI refused an
     # exec) lands in the helper's log, marked as reported rather than decided
     "observe",
+    # a client says it has started (the MCP server an agent launched); the
+    # record carries who connected as the kernel reports it, which is how the
+    # app tells that an agent is really wired up
+    "announce", "connections",
     "audit", "audit_summary", "alerts", "keys", "revoke_key", "revoke",
     # approvals: listing is read-only; approve is gated by the approver's
     # signature inside the handler; deny only cancels work

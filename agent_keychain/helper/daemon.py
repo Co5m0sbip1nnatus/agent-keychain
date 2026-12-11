@@ -201,6 +201,22 @@ class ControlServer:
                 await self._audit(None, None, audit_log.BLOCKED, "rejected (bad_request)")
                 writer.write(error("bad_request", "malformed request"))
                 return
+            if request.op == "http_request":
+                # What the caller says about the request travels with it into
+                # the audit record and nowhere else: it is not an argument of
+                # the request and never part of the decision.
+                said = (request.args.pop("purpose", None), request.args.pop("project", None))
+                try:
+                    stated = await self._in_thread(lambda: self.service.stated(*said))
+                except Exception:
+                    stated = {}
+                context = {"peer": observed, **stated}
+                try:
+                    if len(json.dumps(context)) > audit_log.MAX_EXTRA_BYTES:
+                        context = {"peer": observed}       # what was observed outranks what was said
+                except (TypeError, ValueError):
+                    context = {"peer": observed}
+                audit_log.set_context(context)
             await self._dispatch(request, peer, writer)
         except (ProtocolError, ConnectionError, asyncio.IncompleteReadError) as exc:
             try:
@@ -345,11 +361,19 @@ class ControlServer:
                 except asyncio.TimeoutError:
                     pass
             record = self.service.approvals.get(challenge_id) or {}
-            return record.get("status", "expired")
+            status = record.get("status", "expired")
+            return "expired" if status == "pending" else status
         finally:
             waiters.remove(ev)
             if not waiters:
                 self.service.waiters.pop(challenge_id, None)
+                # The last caller has stopped waiting. The challenge would
+                # otherwise stay answerable until its own deadline, and a
+                # late signature would be accepted for a request nobody is
+                # making (a late "window" approval would open the key).
+                if self.service.approvals.abandon(challenge_id):
+                    audit_log.note(record.get("credential", "-") if isinstance(record, dict) else "-",
+                                   audit_log.BLOCKED, "approval no longer wanted: the request stopped waiting")
 
     async def _await_request_approval(self, request: Request, challenge: dict) -> dict:
         from agent_keychain.helper.service import APPROVAL_WAIT
@@ -380,8 +404,9 @@ class ControlServer:
                                                       approval_record=record))
         if status == "denied":
             return {"text": "Error: the human denied this request.", "blocked": True}
-        return {"text": f"Error: no human approved this request within the wait (approval id {challenge['id']}); "
-                        f"approve it with `agent-keychain approve {challenge['id']}` and retry.", "blocked": True}
+        return {"text": "Error: no human approved this request within the wait. It was cancelled; nothing was "
+                        "sent. Ask again when the human is ready to approve (in the Agent Keychain app).",
+                "blocked": True}
 
 
 
@@ -390,8 +415,8 @@ def _not_approved_message(status: str, challenge: dict) -> str:
         return "too many identical changes are waiting for this approval"
     if status == "denied":
         return "the human denied this change"
-    return (f"this change needs a human's approval and none arrived within {APPROVAL_WAIT_SECONDS}s "
-            f"(approval id {challenge['id']}): run `agent-keychain approve` on your device, then retry")
+    return (f"this change needs a human's approval and none arrived within {APPROVAL_WAIT_SECONDS}s; "
+            "it was cancelled and nothing changed. Ask again when the human is ready to approve")
 
 
 class _NullLock:

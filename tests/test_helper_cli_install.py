@@ -249,3 +249,18 @@ def test_large_output_is_redacted_in_chunks_through_the_helper(daemon):
     red = cg.OutputRedactor()
     out = red.redact_text(big, "Bash")
     assert SECRET not in out and out.count("\n") == big.count("\n")
+
+
+def test_install_stops_before_changing_anything_on_an_interpreter_others_can_modify(monkeypatch):
+    """Not a warning to scroll past: the helper account would protect nothing."""
+    import getpass
+    ran = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(hinst.subprocess, "run", lambda *a, **k: ran.append(a))
+    monkeypatch.setattr(hinst, "interpreter_exposure", lambda python: ["/opt/somewhere/lib/python3.12"])
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    lay = hinst.layout(owner=getpass.getuser())
+    with pytest.raises(hinst.ExposedInterpreter) as exc:
+        hinst.install(lay, wheelhouse="/nonexistent")
+    assert "/opt/somewhere/lib/python3.12" in str(exc.value) and ran == []
+    assert any("can be modified" in line for line in hinst.install(lay, online=True, dry_run=True))

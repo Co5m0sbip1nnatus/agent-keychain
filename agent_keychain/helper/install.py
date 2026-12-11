@@ -286,6 +286,11 @@ def _group_is_root_only(gid: int) -> bool:
         return False
 
 
+class ExposedInterpreter(PermissionError):
+    """The interpreter the helper would run on can be changed by an account
+    other than root. Installation stops."""
+
+
 INTERPRETER_WARNING = (
     "WARNING: this Python can be modified by a non-root account:\n{paths}\n"
     "  The helper would run on it. Anything in that account, including an AI agent, could change it and\n"
@@ -327,6 +332,23 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
         if not dry_run:
             subprocess.run(cmd, check=True, **kw)
 
+    # 0. before anything is changed
+    # The interpreter the helper will run on: by default the one running this
+    # command, or the one named with --python (so a root-owned Python can be
+    # used even when the CLI itself lives in a user-owned environment).
+    base_python = python or sys.executable
+    if python and not os.path.isfile(python):
+        raise FileNotFoundError(f"--python {python}: no such interpreter")
+    exposed = interpreter_exposure(base_python)
+    if exposed:
+        warning = INTERPRETER_WARNING.format(paths="\n".join(f"    {p}" for p in exposed))
+        if not dry_run:
+            # not a warning to scroll past: on such an interpreter the helper
+            # account protects nothing, and this very command would go on to
+            # run it as root
+            raise ExposedInterpreter(warning.replace("WARNING: ", "", 1))
+        log.append(warning)
+
     # 1. account + group
     if lay.platform == "darwin":
         if not _user_exists(lay.helper_user):
@@ -360,15 +382,6 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
         for d in (lay.prefix, os.path.join(lay.prefix, "versions"), lay.code_dir):
             os.makedirs(d, mode=0o755, exist_ok=True)
             _secure_dir(d)
-    # The interpreter the helper will run on: by default the one running this
-    # command, or the one named with --python (so a root-owned Python can be
-    # used even when the CLI itself lives in a user-owned environment).
-    base_python = python or sys.executable
-    if python and not os.path.isfile(python):
-        raise FileNotFoundError(f"--python {python}: no such interpreter")
-    exposed = interpreter_exposure(base_python)
-    if exposed:
-        log.append(INTERPRETER_WARNING.format(paths="\n".join(f"    {p}" for p in exposed)))
     if os.path.isdir(lay.venv) and not dry_run:
         shutil.rmtree(lay.venv)              # never keep a venv that points at another interpreter
     run([base_python, "-m", "venv", lay.venv])

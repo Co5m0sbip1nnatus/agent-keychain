@@ -46,7 +46,7 @@ def normal_credential():
 
 
 def test_gated_credential_refused_when_unauditable(unwritable_audit, gated_credential):
-    result = secure_http_request("fc-gated", "https://evil.com")
+    result = secure_http_request("fc-gated", "https://evil.com", purpose="test")
     assert "fail-closed" in result
     # Refused on auditability BEFORE any policy evaluation or secret access.
     assert "not allowed" not in result
@@ -55,7 +55,7 @@ def test_gated_credential_refused_when_unauditable(unwritable_audit, gated_crede
 def test_gated_credential_proceeds_when_auditable(writable_audit, gated_credential):
     # Same request with a working audit log reaches the policy gauntlet
     # (and is domain-blocked there) instead of the fail-closed gate.
-    result = secure_http_request("fc-gated", "https://evil.com")
+    result = secure_http_request("fc-gated", "https://evil.com", purpose="test")
     assert "fail-closed" not in result
     assert "not allowed" in result
 
@@ -63,7 +63,7 @@ def test_gated_credential_proceeds_when_auditable(writable_audit, gated_credenti
 def test_normal_credential_tolerates_unauditable(unwritable_audit, normal_credential):
     # Best-effort auditing: an ordinary credential still reaches the
     # gauntlet when the log is broken.
-    result = secure_http_request("fc-normal", "https://evil.com")
+    result = secure_http_request("fc-normal", "https://evil.com", purpose="test")
     assert "fail-closed" not in result
     assert "not allowed" in result
 

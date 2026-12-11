@@ -139,6 +139,16 @@ class HelperClient:
     def alert(self, kind: str, key: str, message: str) -> bool:
         return bool(self.call("alert", kind=kind, key=key, message=message))
 
-    def http_request(self, credential_name: str, url: str, method: str = "GET", body: str = "") -> str:
-        data = self.call("http_request", credential_name=credential_name, url=url, method=method, body=body)
+    def http_request(self, credential_name: str, url: str, method: str = "GET", body: str = "",
+                     purpose: str = "", project: str = "") -> str:
+        said = {k: v for k, v in (("purpose", purpose), ("project", project)) if v}
+        try:
+            data = self.call("http_request", credential_name=credential_name, url=url, method=method, body=body, **said)
+        except HelperError as exc:
+            # A helper from before these fields existed refuses them as unknown
+            # arguments, before it looks at the request at all. Ask again the
+            # old way rather than fail every request until it is upgraded.
+            if not said or exc.code != "bad_args":
+                raise
+            data = self.call("http_request", credential_name=credential_name, url=url, method=method, body=body)
         return data["text"] if isinstance(data, dict) else str(data)
