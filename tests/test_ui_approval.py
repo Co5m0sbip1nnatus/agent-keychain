@@ -442,3 +442,29 @@ def test_a_key_the_device_cannot_use_is_replaced_once_and_never_in_a_loop(app, m
     assert second[0] == 409 and "could not use its approval key" in second[1]
     assert setups == [True, True, False]                       # a new key once; afterwards set-up keeps what is there
     assert _mode(daemon) == "per-request" and daemon.client().call("pending_approvals") == []
+
+
+def test_replacing_a_value_in_helper_mode_takes_the_humans_approval(app):
+    """The helper holds the key. A new value goes in only as a signed change,
+    and a cancelled prompt leaves the old value in place."""
+    from agent_keychain.vault.keychain_vault import fingerprint
+    daemon, device, enroll, run = app
+    enroll()
+    replacement = "tok_" + "N3wV4lu3" * 5
+    sha, length = fingerprint(replacement)
+
+    def held():
+        return daemon.client().call("lookup_by_fingerprint", sha256=sha, length=length, service_type="github")
+
+    async def replace(c):
+        r = await c.put("/api/keys/gh/secret", headers=AUTH, json={"secret": replacement})
+        return r.status, await r.json()
+    device.cancel = True
+    status, _ = run(replace)
+    assert status == 403 and held() is None and daemon.client().call("pending_approvals") == []
+    device.cancel = False
+    before = daemon.client().call("get", name="gh")
+    status, answer = run(replace)
+    after = daemon.client().call("get", name="gh")
+    assert status == 200 and replacement not in str(answer) and held() == "gh"
+    assert after["allowed_domains"] == before["allowed_domains"] and after["version"] > before["version"]

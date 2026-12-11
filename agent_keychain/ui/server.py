@@ -663,6 +663,48 @@ async def api_set_disabled(request: web.Request) -> web.Response:
     return web.json_response({"key": key})
 
 
+async def api_replace_secret(request: web.Request) -> web.Response:
+    """Put a new value into an existing key. Its name, the domains it may be
+    sent to, its other rules and its history stay as they are. This is what
+    follows "replace this key at its provider": the new value goes in here
+    and the old one is revoked there.
+
+    A new value changes whose account requests are made with, so with the
+    helper it is approved by the human like any change that gives access."""
+    cfg: UiConfig = request.app[CFG]
+    name = request.match_info["name"]
+    body = await _json_body(request)
+    secret = body.get("secret")
+    if not isinstance(secret, str) or not secret or len(secret) > _MAX_SECRET or secret != secret.strip():
+        return _err(400, "Secret: required, with no leading or trailing spaces.")
+
+    def work():
+        vault = _vault(request)
+        if cfg.helper_factory is not None:
+            before = cfg.helper_factory().call("get", name=name)
+            if not isinstance(before, dict):
+                return None
+            _approved_change(cfg, "rotate", {"name": name, "new_secret": secret}, before)
+            vault.reload()
+        elif not vault.rotate(name, secret):
+            return None
+        entry = vault.get(name)
+        return _public_key(entry, _usage(_all_events(cfg), time.time())) if entry is not None else None
+    try:
+        key = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except ValueError:
+        return _err(400, "That value cannot be stored for this key.")
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    if key is None:
+        return _err(404, "no such key")
+    return web.json_response({"key": key})
+
+
 async def api_delete_key(request: web.Request) -> web.Response:
     name = request.match_info["name"]
     cfg: UiConfig = request.app[CFG]
@@ -836,6 +878,7 @@ async def api_monitor(request: web.Request) -> web.Response:
 # --- first-run set-up ------------------------------------------------------------------
 
 FINDINGS = web.AppKey("findings", dict)
+COPIES = web.AppKey("copies", dict)          # copies of stored keys found in files, by id; values stay here
 
 
 def _setup_view(cfg: UiConfig) -> dict:
@@ -978,7 +1021,8 @@ async def api_setup_import(request: web.Request) -> web.Response:
     finding = request.app[FINDINGS].get(request.match_info["id"])
     if finding is None:
         return _err(404, "That search result is gone. Search again.")
-    checked = _checked_key_fields(await _json_body(request))
+    body = await _json_body(request)
+    checked = _checked_key_fields(body)
     if isinstance(checked, web.Response):
         return checked
     name, service_type, domains = checked
@@ -996,8 +1040,135 @@ async def api_setup_import(request: web.Request) -> web.Response:
     if created is None:
         return _err(409, f"A key named '{name}' already exists.")
     request.app[FINDINGS].pop(finding.id, None)
-    # the copy that was found is still where it was: say so, every time
-    return web.json_response({"key": created, "still_in": finding.source}, status=201)
+    # Stored is half of it: the copy that was found is still where it was, and
+    # an agent can read it there. Take it out if asked; say which it is, every time.
+    original = {"source": finding.source, "removed": False, "why": "", "tracked": False}
+    if body.get("remove") is True:
+        original.update(await asyncio.to_thread(_remove_original, request.app, finding, name))
+    answer = {"key": created, "original": original}
+    if not original["removed"]:
+        answer["still_in"] = finding.source
+    return web.json_response(answer, status=201)
+
+
+# One removal at a time. Each rewrites a whole file from what it read; two at
+# once on the same file would each write back the other's line, key included.
+_FILE_EDIT = threading.Lock()
+
+
+def _remove_original(app: web.Application, finding, name: str) -> dict:
+    """Take a just-imported key out of the file it was found in: every line
+    that assigns it, and only if the file is still the one that was searched."""
+    from agent_keychain.ui import copies
+    home = app[CFG].setup_home or os.path.expanduser("~")
+    changed = {"removed": False, "why": "The file changed since it was searched. Check it by hand."}
+    tracked, done = False, 0
+    try:
+        with _FILE_EDIT:
+            for _ in range(20):                    # the same assignment may be in the file more than once
+                copy = copies.copy_of(finding.path, finding.key, finding.value, name, home)
+                if copy is None:
+                    break
+                if not finding.digest or copy.file_id != finding.file_id or copy.digest != finding.digest:
+                    return changed
+                _file_rewritten(app, finding.path, finding.digest, copies.remove(copy))    # moves finding.digest on too
+                tracked, done = copy.tracked, done + 1
+            else:
+                if copies.copy_of(finding.path, finding.key, finding.value, name, home) is not None:
+                    return {"removed": False, "why": "The key is on more lines of that file than were changed. "
+                                                     "Remove the rest by hand."}
+    except copies.CopyError as exc:
+        return {"removed": False, "why": str(exc)}
+    except Exception as exc:
+        return {"removed": False, "why": f"The file could not be changed ({type(exc).__name__})."}
+    return {"removed": True, "tracked": tracked} if done else changed
+
+
+def _file_rewritten(app: web.Application, path: str, old: str, new: str) -> None:
+    """This process just changed a file: other results about the same file,
+    read when it had the old contents, are about the new contents now."""
+    for item in list(app[FINDINGS].values()) + list(app[COPIES].values()):
+        if item.path == path and item.digest == old:
+            item.digest = new
+
+
+def _fingerprint_match(request: web.Request, only: Optional[str] = None):
+    """A function that names the stored key with a given value, or None. The
+    vault is asked by fingerprint; nothing comes out of it but a name. With
+    ``only``, the answer is that key's name or None.
+
+    With the helper, the question it answers is "which key of this service
+    has this value", and it names one. If two keys of one service hold the
+    same value, a copy is reported under the one the helper names and not
+    under the other: the helper is not asked to confirm a value key by key."""
+    from agent_keychain.vault.keychain_vault import fingerprint
+    vault = _vault(request)
+    vault.reload()
+    entries = vault.list_credentials()
+    services = sorted({c.service_type for c in entries if only is None or c.name == only})
+    ask = getattr(vault, "lookup_by_fingerprint", None)       # helper mode: the helper compares, and answers with a name
+
+    def match(value: str):
+        sha, length = fingerprint(value)
+        if ask is None:                                        # no helper: this process holds the fingerprints itself
+            names = [c.name for c in entries if c.secret_sha256 == sha and c.secret_len == length]
+            return (only if only in names else None) if only is not None else (names[0] if names else None)
+        for service in services:
+            name = ask(sha, length, service)
+            if name and (only is None or name == only):
+                return name
+        return None
+    return match
+
+
+async def api_copies_check(request: web.Request) -> web.Response:
+    """Look in the usual files for copies of stored keys (of one key, if
+    named). Says where each is and what was looked at; never a value."""
+    from agent_keychain.ui import copies
+    cfg: UiConfig = request.app[CFG]
+    body = await _json_body(request)
+    only = body.get("name")
+    if only is not None and (not isinstance(only, str) or not _NAME_RE.match(only)):
+        return _err(400, "Unknown key.")
+
+    def work():
+        return copies.find(_fingerprint_match(request, only), cfg.setup_home)
+    try:
+        found = await asyncio.to_thread(work)
+    except Exception as exc:
+        return _err(502, f"The check could not be completed ({getattr(exc, 'code', type(exc).__name__)}).")
+    kept = request.app[COPIES]
+    for old in [k for k, c in kept.items() if only is None or c.name == only]:
+        kept.pop(old, None)
+    kept.update({c.id: c for c in found["copies"]})
+    return web.json_response({"copies": [c.public() for c in found["copies"]], "checked": found["checked"],
+                              "unread": found["unread"], "unread_count": found["unread_count"],
+                              "complete": found["complete"], "marker": copies.MARKER})
+
+
+async def api_copies_remove(request: web.Request) -> web.Response:
+    """Take one found copy out of its file. Only a copy this process found and
+    showed, and only if the file is still exactly what was looked at."""
+    from agent_keychain.ui import copies
+    copy = request.app[COPIES].get(request.match_info["id"])
+    if copy is None:
+        return _err(404, "That result is gone. Check again.")
+    def work():
+        # The result may be old: only a key the vault still holds, with this
+        # very value, is a reason to take anything out of a file.
+        if _fingerprint_match(request, copy.name)(copy.value) != copy.name:
+            raise copies.CopyError("This key is no longer in the vault with that value. Check again.")
+        with _FILE_EDIT:
+            _file_rewritten(request.app, copy.path, copy.digest, copies.remove(copy))
+    try:
+        await asyncio.to_thread(work)
+    except copies.CopyError as exc:
+        request.app[COPIES].pop(copy.id, None)
+        return _err(409, str(exc))
+    except Exception as exc:
+        return _err(502, f"The helper did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    request.app[COPIES].pop(copy.id, None)
+    return web.json_response({"removed": True, "source": copy.source, "name": copy.name, "tracked": copy.tracked})
 
 
 async def api_setup_finish(request: web.Request) -> web.Response:
@@ -1031,10 +1202,14 @@ def create_app(cfg: UiConfig) -> web.Application:
     app.router.add_post("/api/keys", api_add_key)
     app.router.add_put("/api/keys/{name}/disabled", api_set_disabled)
     app.router.add_put("/api/keys/{name}/approval", api_set_approval)
+    app.router.add_put("/api/keys/{name}/secret", api_replace_secret)
     app.router.add_post("/api/touch-id/enable", api_touch_id_enable)
     app.router.add_post("/api/approvals/{id}/{decision:approve|deny}", api_decide)
     app.router.add_delete("/api/keys/{name}", api_delete_key)
     app[FINDINGS] = {}
+    app[COPIES] = {}
+    app.router.add_post("/api/copies/check", api_copies_check)
+    app.router.add_post("/api/copies/{id}/remove", api_copies_remove)
     app.router.add_get("/api/setup", api_setup)
     app.router.add_get("/api/monitor", api_monitor)
     app.router.add_get("/api/retention", api_retention)

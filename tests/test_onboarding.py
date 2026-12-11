@@ -40,7 +40,7 @@ def test_scrub_file_replaces_values_without_backup(tmp_path):
     after = f.read_text()
     assert secret not in after
     assert "PORT=80" in after            # non-secret content untouched
-    assert "<scrubbed-by-agent-keychain>" in after
+    assert "moved-to-agent-keychain" in after
     # no plaintext copy is left behind, and the file keeps its permissions
     assert sorted(p.name for p in tmp_path.iterdir()) == ["app.env"]
     assert (f.stat().st_mode & 0o777) == 0o600

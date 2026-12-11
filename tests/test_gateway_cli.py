@@ -50,7 +50,7 @@ def test_import_scrub_rewrites_with_surrogate_and_base_url(home, capsys):
     assert OPENAI_KEY not in after and GITHUB_KEY not in after
     assert "DEBUG=1" in after
     assert "OPENAI_BASE_URL=http://127.0.0.1:7421/v1" in after
-    assert "<scrubbed-by-agent-keychain>" in after          # non-gateway secret: marker
+    assert "moved-to-agent-keychain" in after          # non-gateway secret: marker
     assert sorted(p.name for p in proj.iterdir()) == ["app.env"]   # no .bak
 
     vault = KeychainVault()

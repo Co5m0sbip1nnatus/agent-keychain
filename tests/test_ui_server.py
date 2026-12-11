@@ -256,3 +256,31 @@ def test_background_server_stopped_before_it_started_never_serves(env):
     with pytest.raises(RuntimeError):
         srv.start(timeout=3)
     assert not srv._thread.is_alive()
+
+
+def test_replacing_a_value_keeps_the_key_and_its_rules(env):
+    KeychainVault().store("gh", SECRET, "github", allowed_domains=["api.github.com"], allowed_methods=["GET"])
+    replacement = "tok_" + "N3wV4lu3" * 5
+
+    async def scenario(c):
+        ok = await c.put("/api/keys/gh/secret", headers=AUTH, json={"secret": replacement})
+        missing = await c.put("/api/keys/nope/secret", headers=AUTH, json={"secret": replacement})
+        empty = await c.put("/api/keys/gh/secret", headers=AUTH, json={"secret": ""})
+        padded = await c.put("/api/keys/gh/secret", headers=AUTH, json={"secret": " " + replacement})
+        return ok.status, await ok.json(), missing.status, empty.status, padded.status
+    status, answer, missing, empty, padded = run(scenario)
+    assert (status, missing, empty, padded) == (200, 404, 400, 400)
+    assert replacement not in str(answer) and answer["key"]["allowed_domains"] == ["api.github.com"]
+    vault = KeychainVault()
+    entry = vault.get("gh")
+    assert entry.allowed_methods == ["GET"] and entry.last_rotated_at is not None
+    from agent_keychain.vault.keychain_vault import fingerprint
+    assert (entry.secret_sha256, entry.secret_len) == fingerprint(replacement)
+
+
+def test_read_only_app_cannot_replace_a_value(env):
+    KeychainVault().store("gh", SECRET, "github", allowed_domains=["api.github.com"])
+
+    async def scenario(c):
+        return (await c.put("/api/keys/gh/secret", headers=AUTH, json={"secret": "tok_" + "N3wV4lu3" * 5})).status
+    assert run(scenario, read_only=True) == 403

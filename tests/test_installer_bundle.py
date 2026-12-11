@@ -40,10 +40,13 @@ def test_app_bundle_is_a_launcher_for_the_root_owned_code(tmp_path, monkeypatch)
     lay = _layout()
     hinst.install_app_bundle(lay, bundle)
     assert owned == [(bundle, 0, 0)]
-    assert not os.path.exists(os.path.join(bundle, "Contents", "Resources"))       # rebuilt, not patched
+    assert os.listdir(os.path.join(bundle, "Contents", "Resources")) == ["AppIcon.icns"]   # rebuilt, not patched
     with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
         info = plistlib.load(f)
     assert info["CFBundleExecutable"] == "Agent Keychain" and info["CFBundleShortVersionString"] == "9.9.9"
+    icon = os.path.join(bundle, "Contents", "Resources", info["CFBundleIconFile"] + ".icns")
+    with open(icon, "rb") as f:
+        assert f.read(4) == b"icns"                                               # a real icon file ships with the package
     exe = os.path.join(bundle, "Contents", "MacOS", info["CFBundleExecutable"])
     assert os.stat(exe).st_mode & 0o777 == 0o755
     text = open(exe).read()

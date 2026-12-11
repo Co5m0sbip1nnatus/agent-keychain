@@ -21,7 +21,9 @@ from agent_keychain.guard.credential_guard import scan
 from agent_keychain.guard.env_scanner import _name_looks_secret
 
 _LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.+?)\s*$")
-_SCRUB_MARKER = "<scrubbed-by-agent-keychain>"
+# Plain letters and dashes: a shell reading an unquoted "<...>" would take it
+# for a redirection. The app writes the same marker (ui/copies.py).
+_SCRUB_MARKER = "moved-to-agent-keychain"
 
 # Map a key name to a likely service type, for domain inference at import time.
 _SERVICE_HINTS = {

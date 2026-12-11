@@ -347,7 +347,14 @@ def app_info_plist(lay: Layout) -> dict:
         "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleShortVersionString": lay.version, "CFBundleVersion": lay.version,
         "LSMinimumSystemVersion": "12.0", "NSHighResolutionCapable": True,
+        "CFBundleIconFile": "AppIcon",
     }
+
+
+def _app_icon() -> str:
+    """The icon that ships with the package (drawn in scripts/app-icon.svg)."""
+    from agent_keychain import ui
+    return os.path.join(os.path.dirname(os.path.abspath(ui.__file__)), "AppIcon.icns")
 
 
 def app_launcher(lay: Layout) -> str:
@@ -378,6 +385,11 @@ def install_app_bundle(lay: Layout, bundle: str = APP_BUNDLE) -> None:
     with open(exe, "w") as f:
         f.write(app_launcher(lay))
     os.chmod(exe, 0o755)
+    icon = _app_icon()
+    if os.path.isfile(icon) and not os.path.islink(icon):       # without it the app still opens, with a plain icon
+        resources = os.path.join(bundle, "Contents", "Resources")
+        os.makedirs(resources, mode=0o755)
+        shutil.copyfile(icon, os.path.join(resources, "AppIcon.icns"))
     _chown_tree(bundle, 0, 0)
     _chmod_tree(bundle, 0o755, 0o644, keep_exec=True)
 

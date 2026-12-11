@@ -20,12 +20,12 @@
   var state = {
     tab: 'keys', info: null, keys: [], sel: null, panel: 'detail', confirm: null,
     events: [], summary: { week: 0, blocked: 0, hosts: 0, callers: 0 },
-    addError: '', busy: false, fatal: '',
+    addError: '', busy: false, fatal: '', copies: {},
     mon: { ret: { open: false, info: null, pick: undefined, preview: null }, range: '7d', key: '', session: '', result: '', q: '', from: null, to: null, limit: 200, view: 'req', sel: null,
       tech: false, filters: false, searching: false, cues: false, showControl: false, confirm: null, open: {}, openDays: {}, data: null, stale: '' },
     waiting: '',  // what a Touch ID prompt is currently being answered for
     setup: null,  // first-run set-up as the server sees it
-    wiz: { step: 0, busy: false, msg: '', chosen: '', findings: null, picked: {}, edits: {}, results: {}, left: [] }
+    wiz: { step: 0, busy: false, msg: '', chosen: '', findings: null, picked: {}, edits: {}, results: {}, origin: {}, left: [] }
   };
   var main = document.getElementById('main');
 
@@ -182,6 +182,101 @@
           done(); fail(err); refresh();
         });
   }
+  // A new value for an existing key: what the human does after replacing the
+  // key at its provider. Name, rules and history stay.
+  function replaceSecret(k, ro) {
+    var open = state.replacing === k.name;
+    if (!open) {
+      return h('button', { class: 'link', type: 'button', disabled: ro || state.busy, text: 'Replace the value…',
+        onclick: function () { state.replacing = k.name; state.replaceError = ''; render(); } });
+    }
+    var input = h('input', { class: 'field', type: 'password', placeholder: 'Paste the new value once', autocomplete: 'new-password',
+      'aria-label': 'New value for ' + k.name, disabled: state.busy });
+    function submit() {
+      var value = input.value;
+      if (!value) { return; }
+      state.replaceError = '';
+      ask('replace the value of ' + k.name);
+      api('PUT', '/api/keys/' + encodeURIComponent(k.name) + '/secret', { secret: value }).then(function (d) {
+        input.value = '';
+        if (stillApplying(d)) { state.replacing = null; return; }
+        done(); state.replacing = null;
+        toast(k.name + ': value replaced');
+        checkCopies(k.name);                      // is the new value sitting in a file as well?
+        return refresh();
+      }, function (err) {
+        if (needsSetup(err, submit)) { return; }
+        done(); state.replaceError = err.message; render();
+      });
+    }
+    return h('div', { class: 'replace' },
+      h('p', { class: 'note', text: 'Create a new key at the service, paste it here, then revoke the old one there. The name, allowed domains and history of this key stay as they are.' }),
+      input,
+      state.replaceError ? h('p', { class: 'error', text: state.replaceError }) : null,
+      h('div', { class: 'row-btns' },
+        h('button', { class: 'btn primary', type: 'button', disabled: state.busy, text: 'Replace Value', onclick: submit }),
+        h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Cancel',
+          onclick: function () { state.replacing = null; state.replaceError = ''; render(); } })));
+  }
+  // Copies of a stored key that are still in the user's files: found on
+  // request (and once, right after a key is added by hand), removed one at a time.
+  var CHECKED = 'dotenv and shell start-up files in your home folder';
+  function checkCopies(name) {
+    var c = state.copies[name] = state.copies[name] || {};
+    c.busy = true; c.error = ''; c.done = '';
+    render();
+    return api('POST', '/api/copies/check', { name: name }).then(function (d) {
+      c.busy = false; c.result = d; render();
+    }, function (err) { c.busy = false; c.error = err.message; render(); });
+  }
+  function removeCopy(name, copy) {
+    var c = state.copies[name];
+    c.busy = true; c.error = ''; render();
+    api('POST', '/api/copies/' + encodeURIComponent(copy.id) + '/remove').then(function (d) {
+      c.busy = false; c.confirm = null;
+      c.result.copies = c.result.copies.filter(function (x) { return x.id !== copy.id; });
+      c.done = 'Removed from ' + d.source + '. Restart apps and terminals that use this file.' +
+        (d.tracked ? ' This file is in git: earlier commits may still contain the key. Replace it at its provider.' : '');
+      render();
+    }, function (err) { c.busy = false; c.confirm = null; c.error = err.message; render(); });
+  }
+  function copiesGroup(k) {
+    var c = state.copies[k.name] || {}, r = c.result, body = [];
+    if (r && r.copies.length) {
+      body.push(h('p', { class: 'note warn', text: 'This key is still in ' + plural(r.copies.length, 'place') + ' in your files. An agent can read it there.' }));
+      r.copies.forEach(function (x) {
+        var asking = c.confirm === x.id;
+        body.push(h('div', { class: 'copy-row' },
+          h('span', { class: 'mono wrap', text: x.source + ':' + x.line }),
+          h('span', { class: 'note', text: x.variable + (x.tracked ? ' · file is in git' : '') }),
+          !x.fixable ? h('span', { class: 'note', text: x.why_not })
+            : asking ? h('div', {},
+                h('p', { class: 'note', text: 'The value on that line becomes ' + r.marker + '. Programs that read this file stop working until they use Agent Keychain. There is no undo.' }),
+                h('div', { class: 'row-btns' },
+                  h('button', { class: 'btn danger', type: 'button', disabled: c.busy, text: 'Remove from file', onclick: function () { removeCopy(k.name, x); } }),
+                  h('button', { class: 'btn', type: 'button', disabled: c.busy, text: 'Cancel', onclick: function () { c.confirm = null; render(); } })))
+            : h('button', { class: 'link strong', type: 'button', disabled: c.busy, text: 'Remove from file…',
+                'aria-label': 'Remove this key from ' + x.source, onclick: function () { c.confirm = x.id; render(); } })));
+      });
+    } else if (r) {
+      body.push(h('p', { class: 'note', text: 'No match in the ' + plural(r.checked, 'file') + ' checked.' }));
+    }
+    if (r) {
+      // what a result does and does not cover, whether or not it found anything
+      body.push(h('p', { class: 'note', text: 'Checked: ' + CHECKED + '.' +
+        (r.complete ? '' : ' Not all of them could be checked, so there may be more.') +
+        ' Other places, such as history and backups, are not checked.' }));
+    }
+    if (r && r.unread.length) {
+      body.push(h('p', { class: 'note', text: 'Could not be read: ' + r.unread.join(', ') +
+        (r.unread_count > r.unread.length ? ' and ' + (r.unread_count - r.unread.length) + ' more' : '') }));
+    }
+    if (c.done) { body.push(h('p', { class: 'note ok', text: c.done })); }
+    if (c.error) { body.push(h('p', { class: 'error', text: c.error })); }
+    body.push(h('button', { class: 'link', type: 'button', disabled: c.busy, text: c.busy ? 'Checking…' : r ? 'Check again' : 'Check for copies in my files',
+      onclick: function () { checkCopies(k.name); } }));
+    return h('div', { class: 'group' }, h('span', { class: 'label', text: 'Copies outside the vault' }), body);
+  }
   var MODE_TEXT = { 'off': 'Not required', 'window': 'Your approval, once per 30 minutes', 'per-request': 'Your approval for every request' };
 
   // Making a key stricter applies at once. Making it looser is answered by the
@@ -246,6 +341,7 @@
       if (d.pending) { state.addError = ''; state.panel = 'detail'; stillApplying(d); return; }
       state.busy = false; state.addError = ''; state.panel = 'detail'; state.sel = d.key.name;
       toast(d.key.name + ' added');
+      checkCopies(d.key.name);                    // stored is half of it: is it still in a file?
       return refresh();
     }, function (err) {
       if (note) { note.hidden = true; }
@@ -317,6 +413,7 @@
       h('div', { class: 'group' },
         h('span', { class: 'label', text: 'Access' }),
         kv('Secret', 'Stored, never shown'),
+        replaceSecret(k, ro),
         kv('Domains', domainsText(k), true),
         kv('Methods', list(k.allowed_methods, 'Any')),
         kv('Paths', list(k.allowed_paths, 'Any'), k.allowed_paths.length > 0),
@@ -334,6 +431,7 @@
             onclick: function () { setDisabled(k, !k.disabled); } })),
         k.disabled ? h('p', { class: 'note', text: 'Requests with this key are blocked. Switching it back on needs your approval.' }) : null,
         approvalControls(k)),
+      copiesGroup(k),
       ro ? h('p', { class: 'note', text: state.info.read_only_reason }) : null,
       h('div', { class: 'panel-foot' },
         h('button', { class: 'btn', text: 'View Activity', onclick: function () {
@@ -939,7 +1037,7 @@
     state.wiz.busy = true; state.wiz.msg = 'Looking through your home folder…'; render();
     api('POST', '/api/setup/scan').then(function (d) {
       var w = state.wiz;
-      w.busy = false; w.msg = ''; w.findings = d.findings; w.picked = {}; w.edits = {}; w.results = {}; w.left = [];
+      w.busy = false; w.msg = ''; w.findings = d.findings; w.picked = {}; w.edits = {}; w.results = {}; w.origin = {}; w.left = [];
       d.findings.forEach(function (f) {
         w.edits[f.id] = { name: f.name, service: f.service, domains: f.domains.join(', ') };
       });
@@ -960,9 +1058,14 @@
       render();
       api('POST', '/api/setup/import/' + encodeURIComponent(f.id), {
         name: e.name.trim(), service_type: e.service.trim().toLowerCase(),
-        allowed_domains: e.domains.split(',').map(function (x) { return x.trim(); }).filter(Boolean)
+        allowed_domains: e.domains.split(',').map(function (x) { return x.trim(); }).filter(Boolean),
+        remove: w.remove !== false
       }).then(function (d) {
+        var o = d.original || {};
         w.results[f.id] = d.pending ? 'Approved; still being applied' : 'Added';
+        // two results, never one: in the vault, and whether the original is gone
+        w.origin[f.id] = d.pending ? 'Still in ' + f.source + '. When the key appears under Keys, open it and use “Check for copies in my files”.' : o.removed ? 'Removed from ' + o.source + '.' + (o.tracked ? ' This file is in git: earlier commits may still contain the key. Replace it at its provider.' : '')
+          : 'Still in ' + (o.source || d.still_in) + (o.why ? ': ' + o.why : '.');
         if (d.still_in && w.left.indexOf(d.still_in) < 0) { w.left.push(d.still_in); }
         next();
       }, function (err) {
@@ -1142,7 +1245,8 @@
         h('div', { class: 'wiz-find-fields' },
           field('name', 'mono', 'name'), field('service', '', 'service'), field('domains', 'mono', 'allowed domain')),
         f.exists && !result ? h('span', { class: 'note', text: 'A key with this name is already in the vault.' }) : null,
-        result ? h('span', { class: result === 'Added' ? 'note ok' : 'note', text: result }) : null));
+        result ? h('span', { class: result === 'Added' ? 'note ok' : 'note', text: result }) : null,
+        w.origin && w.origin[f.id] ? h('span', { class: w.origin[f.id].indexOf('Removed') === 0 ? 'note ok' : 'note warn', text: w.origin[f.id] }) : null));
   }
 
   var wizNav = { back: null, forward: null };
@@ -1199,13 +1303,18 @@
         primary = { text: 'Continue', fn: to(4) };
       } else {
         body.push(h('div', { class: 'wiz-list' }, w.findings.map(findingRow)));
-        if (!w.left.length) {
-          body.push(h('p', { class: 'note', text: 'Imported keys may still exist in their original files. Remove those copies before relying on the vault.' }));
-        }
+        body.push(h('label', { class: 'chk' },
+          h('input', { type: 'checkbox', checked: w.remove !== false, disabled: w.busy,
+            onchange: function (ev) { w.remove = ev.target.checked; render(); } }),
+          h('span', { text: 'Take each key out of its file once it is in the vault' })));
+        body.push(h('p', { class: 'note', text: w.remove !== false
+          ? 'The value in the file is replaced with moved-to-agent-keychain. Programs that read that file stop working until they use Agent Keychain. No backup is kept, and there is no undo.'
+          : 'The keys stay readable in their files, where an agent can read them. The vault protects only what is not also somewhere else.' }));
         if (w.left.length) {
           body.push(h('p', { class: 'error', text: 'The keys you added are still in ' + w.left.join(', ') + '. An agent can read them there. Remove them from those files, and replace them at the service if an agent may already have seen them.' }));
         }
-        if (picked) { skip = to(4); primary = { text: 'Add ' + plural(picked, 'Key'), fn: wizImport }; }
+        // the button says both things it will do: the removal is asked for, not assumed
+        if (picked) { skip = to(4); primary = { text: 'Add ' + plural(picked, 'Key') + (w.remove !== false ? ' and Remove from Files' : ''), fn: wizImport }; }
         else { primary = { text: 'Continue', fn: to(4) }; }
       }
     } else {

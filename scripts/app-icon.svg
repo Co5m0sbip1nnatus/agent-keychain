@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Agent Keychain app icon: a key whose blade is three masked characters.
+     AppIcon.icns is made from this: render at 1024, resize with sips, pack with iconutil. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A2C33"/><stop offset="1" stop-color="#101113"/>
+    </linearGradient>
+    <filter id="lift" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)" filter="url(#lift)"/>
+  <rect x="101" y="101" width="822" height="822" rx="185" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+  <circle cx="296" cy="512" r="100" fill="none" stroke="#F4F4F1" stroke-width="76"/>
+  <circle cx="508" cy="512" r="46" fill="#F4F4F1"/>
+  <circle cx="648" cy="512" r="46" fill="#F4F4F1"/>
+  <circle cx="788" cy="512" r="46" fill="#FFC53D"/>
+</svg>

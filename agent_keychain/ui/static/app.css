@@ -283,3 +283,12 @@ button.hb:hover .lbl { text-decoration: underline; }
 .pop.right { left: auto; right: 0; width: 300px; text-align: left; }
 .pop .note.warn { color: var(--bad); }
 .pop .row-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Copies of a stored key found in the user's files */
+.note.warn { color: var(--bad); }
+.copy-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); }
+.copy-row .row-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+label.chk { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.group > .link { align-self: flex-start; }
+.replace { display: flex; flex-direction: column; gap: 8px; padding: 8px 0; }
+.replace .row-btns { display: flex; gap: 8px; }

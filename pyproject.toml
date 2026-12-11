@@ -70,5 +70,5 @@ agent-keychain = "agent_keychain.cli:main"
 include = ["agent_keychain*"]
 
 [tool.setuptools.package-data]
-"agent_keychain.ui" = ["static/*"]
+"agent_keychain.ui" = ["static/*", "AppIcon.icns"]
 

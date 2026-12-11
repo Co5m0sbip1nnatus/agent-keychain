@@ -496,6 +496,10 @@ class Finding:
     source: str              # path, shown with ~
     path: str
     value: str = field(repr=False, default="")     # stays in this process
+    # the file as it was when searched: removing the key later is refused if
+    # the file is no longer this one, byte for byte (see ui/copies.py)
+    file_id: tuple = field(repr=False, default=(0, 0))
+    digest: str = field(repr=False, default="")
 
     def public(self, domains: list, exists: bool) -> dict:
         return {"id": self.id, "key": self.key, "name": self.name, "service": self.service,
@@ -506,12 +510,19 @@ def _is_dotenv(filename: str) -> bool:
     return (filename == ".env" or filename.startswith(".env.")) and not filename.endswith(_NOT_REAL)
 
 
-def candidate_files(home: str, max_depth: int = 4, deadline: Optional[float] = None, max_files: int = 300) -> list:
+def candidate_files(home: str, max_depth: int = 4, deadline: Optional[float] = None, max_files: int = 300,
+                    refused: Optional[list] = None) -> list:
     """Shell start-up files in the home directory, and dotenv files in the
-    folders under it (not hidden folders, not dependency folders)."""
+    folders under it (not hidden folders, not dependency folders). Folders
+    that could not be entered (permissions, macOS privacy settings) are
+    appended to ``refused`` so the caller can say what was not looked at."""
     found = [os.path.join(home, f) for f in _SHELL_FILES if os.path.isfile(os.path.join(home, f))]
     base_depth = home.rstrip(os.sep).count(os.sep)
-    for root, dirs, files in os.walk(home):
+
+    def could_not_enter(error: OSError) -> None:
+        if refused is not None and error.filename:
+            refused.append(error.filename)
+    for root, dirs, files in os.walk(home, onerror=could_not_enter):
         if deadline is not None and time.monotonic() > deadline or len(found) >= max_files:
             break
         depth = root.rstrip(os.sep).count(os.sep) - base_depth
@@ -545,6 +556,17 @@ def _read_plain_file(path: str) -> Optional[str]:
     return None if len(data) > MAX_FILE_BYTES else data.decode("utf-8", errors="replace")
 
 
+def _identity(path: str, content: str) -> tuple:
+    """(device, inode) and SHA-256 of the file, if it still reads as the text
+    just parsed; otherwise nothing, and removal from it will be refused."""
+    import hashlib
+    from agent_keychain.ui import copies
+    got = copies.read(path)
+    if got is None or got[0] != content:
+        return (0, 0), ""
+    return (got[2].st_dev, got[2].st_ino), hashlib.sha256(got[1]).hexdigest()
+
+
 def _vault_name(key: str, taken: set) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:56] or "key"
     name, n = base, 2
@@ -563,6 +585,7 @@ def find_keys(home: Optional[str] = None, seconds: float = 8.0) -> list:
         content = _read_plain_file(path)
         if content is None:
             continue
+        file_id, digest = _identity(path, content)
         for item in parse_secret_lines(content):
             value = item["value"]
             # a reference to another variable or a command is not a key
@@ -571,7 +594,8 @@ def find_keys(home: Optional[str] = None, seconds: float = 8.0) -> list:
             seen.add((path, item["key"]))
             shown = "~" + path[len(home):] if path.startswith(home + os.sep) else path
             findings.append(Finding(id=secrets.token_hex(8), key=item["key"], name=_vault_name(item["key"], taken),
-                                    service=item.get("service") or "", source=shown, path=path, value=value))
+                                    service=item.get("service") or "", source=shown, path=path, value=value,
+                                    file_id=file_id, digest=digest))
             if len(findings) >= MAX_FINDINGS:
                 return findings
     return findings
