@@ -20,7 +20,7 @@
   var state = {
     tab: 'keys', info: null, keys: [], sel: null, panel: 'detail', confirm: null,
     events: [], summary: { week: 0, blocked: 0, hosts: 0, callers: 0 },
-    addError: '', busy: false, fatal: '', copies: {},
+    addError: '', busy: false, fatal: '', copies: {}, status: null, removal: null,
     mon: { ret: { open: false, info: null, pick: undefined, preview: null }, range: '7d', key: '', session: '', result: '', q: '', from: null, to: null, limit: 200, view: 'req', sel: null,
       tech: false, filters: false, searching: false, cues: false, showControl: false, confirm: null, open: {}, openDays: {}, data: null, stale: '' },
     waiting: '',  // what a Touch ID prompt is currently being answered for
@@ -133,21 +133,31 @@
   function renderIfChanged() {
     // A background refresh that changed nothing must not rebuild the page:
     // that would drop keyboard focus and hover every few seconds.
-    var sig = JSON.stringify([state.keys, state.mon.data, state.mon.stale, touchId(), pending(), state.waiting, state.setup]);
+    var sig = JSON.stringify([state.keys, state.mon.data, state.mon.stale, touchId(), pending(), state.waiting, state.setup, state.status]);
     if (sig === lastShown && main.firstChild) { return; }
     lastShown = sig;
     render();
   }
+  function loadStatus() { return api('GET', '/api/status').then(function (d) { state.status = d; }, function () { /* shown as unknown */ }); }
   function refresh() {
-    return Promise.all([loadState(), loadKeys(), loadEvents(), loadSetup()]).then(function () {
+    return Promise.all([loadState(), loadKeys(), loadEvents(), loadSetup(), loadStatus()]).then(function () {
       if (state.fatal) { state.fatal = ''; lastShown = ''; }
       renderIfChanged();
     }, function (err) {
       state.signedOut = err.status === 401;
-      state.fatal = err.status === 401
-        ? 'This window is not signed in. Start the app again with: agent-keychain ui'
-        : 'Agent Keychain is not answering. Start it again with: agent-keychain ui';
-      render();
+      if (err.status === 401) {
+        state.fatal = 'This window is not signed in. Close it and open Agent Keychain again.';
+        render();
+        return;
+      }
+      // The app answered but could not get the keys: if that is because the
+      // vault is down, say so on the Status page, with what to do about it.
+      return loadStatus().then(function () {
+        var hp = state.status && state.status.helper;
+        if (hp && !hp.answering) { state.fatal = ''; state.tab = 'status'; render(); return; }
+        state.fatal = 'Agent Keychain is not answering. Close this window and open the app again.';
+        render();
+      });
     });
   }
 
@@ -1261,6 +1271,132 @@
         onclick: function () { wizConnect(a); } })));
   }
   var GRANT_NOTE = 'Setting up an agent does not grant access to keys. Each request follows the key’s rules and approval setting.';
+  // ---- status: is this installation working, and the few things to change about it ----
+  function statusProblems() {
+    var s = state.status, n = 0;
+    if (!s) { return 0; }
+    if (s.mode === 'helper' && (!s.helper || !s.helper.answering || s.helper.outdated)) { n += 1; }
+    return n + (s.alerts || []).length;
+  }
+  function statusRow(ok, title, detail, action) {
+    return h('div', { class: 'srow' },
+      h('span', { class: 'dot ' + (ok === true ? 'ok' : ok === false ? 'bad' : ''), 'aria-hidden': 'true' }),
+      h('div', { class: 'srow-text' }, h('strong', { text: title }), detail ? h('span', { class: 'muted', text: detail }) : null),
+      action || null);
+  }
+  function touchOff() {
+    state.busy = true; state.waiting = 'Enter your administrator password in the system dialog.'; render();
+    api('POST', '/api/touch-id/disable').then(function () { done(); toast('Approval on this Mac is off'); return refresh(); },
+      function (err) { done(); fail(err); });
+  }
+  function touchOn() {
+    state.busy = true; state.waiting = 'Enter your administrator password in the system dialog.'; render();
+    api('POST', '/api/touch-id/enable').then(function () { done(); toast('Approval on this Mac is on'); return refresh(); },
+      function (err) { done(); fail(err); });
+  }
+  function revokeStandin(k) {
+    state.busy = true; render();
+    api('POST', '/api/standins/' + encodeURIComponent(k.handle) + '/revoke').then(function () {
+      done(); toast('Stand-in key revoked'); return refresh();
+    }, function (err) { done(); fail(err); });
+  }
+  function ackAlerts() {
+    ask('mark the alerts as seen');
+    api('POST', '/api/alerts/ack').then(function (d) { if (stillApplying(d)) { return; } done(); return refresh(); },
+      function (err) { if (needsSetup(err, ackAlerts)) { return; } done(); fail(err); });
+  }
+  function removeApp() {
+    var r = state.removal;
+    state.busy = true; state.waiting = 'Enter your administrator password in the system dialog.'; render();
+    api('POST', '/api/uninstall', { delete_keys: !!r.deleteKeys, confirm: r.typed || '' }).then(function (d) {
+      done(); state.removal = { done: d };
+      render();
+    }, function (err) { done(); r.error = err.message; render(); });
+  }
+  function removalBox() {
+    var r = state.removal;
+    if (!r) {
+      return h('button', { class: 'btn danger', type: 'button', disabled: state.busy, text: 'Remove Agent Keychain…',
+        onclick: function () { state.removal = { deleteKeys: false, typed: '', error: '' }; render(); } });
+    }
+    var typed = h('input', { class: 'field mono', type: 'text', value: r.typed, placeholder: 'DELETE', spellcheck: 'false',
+      'aria-label': 'Type DELETE to confirm', oninput: function (ev) { r.typed = ev.target.value; go.disabled = !ready(); } });
+    function ready() { return !state.busy && (!r.deleteKeys || r.typed === 'DELETE'); }
+    var go = h('button', { class: 'btn danger', type: 'button', disabled: !ready(),
+      text: r.deleteKeys ? 'Remove and Delete Keys' : 'Remove, Keep Keys', onclick: removeApp });
+    return h('div', { class: 'removal' },
+      h('p', { class: 'note', text: 'This stops the vault, removes the app and its code, and takes Agent Keychain out of your agents. Agents can no longer use your keys through it.' }),
+      h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: r.deleteKeys, disabled: state.busy,
+        onchange: function (ev) { r.deleteKeys = ev.target.checked; r.typed = ''; render(); } }),
+        h('span', { text: 'Also delete the stored keys' })),
+      r.deleteKeys
+        ? h('p', { class: 'note warn', text: 'The keys cannot be shown or recovered afterwards. Make sure you can create new ones at each service. Type DELETE to confirm.' })
+        : h('p', { class: 'note', text: 'The keys stay on this Mac, readable only by the vault’s own account. Installing again brings them back.' }),
+      r.deleteKeys ? typed : null,
+      r.error ? h('p', { class: 'error', text: r.error }) : null,
+      h('div', { class: 'row-btns' }, go,
+        h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Cancel', onclick: function () { state.removal = null; render(); } })));
+  }
+  function statusView() {
+    var s = state.status, rows = [], hp = s && s.helper;
+    if (state.removal && state.removal.done) {
+      var d = state.removal.done;
+      return h('section', { class: 'list' }, h('div', { class: 'bar' }, h('h1', { class: 'grow', text: 'Status' })),
+        h('div', { class: 'status-page' },
+          emptyBlock('Agent Keychain has been removed', d.keys_deleted ? 'The stored keys were deleted. You can close this window.'
+            : 'The stored keys were kept. You can close this window.'),
+          (d.notes || []).map(function (n) { return h('p', { class: 'note', text: n }); })));
+    }
+    if (!s) { rows.push(statusRow(null, 'Checking…', '')); }
+    else if (s.mode !== 'helper') {
+      rows.push(statusRow(null, 'Running without the vault helper', 'Keys are kept in your own account’s keychain. An agent with your permissions can reach them. Install Agent Keychain with its installer to keep them under a separate account.'));
+    } else if (!hp || !hp.answering) {
+      rows.push(statusRow(false, 'The vault is not running', 'Agents cannot use your keys, and nothing can be changed here until it is back.'));
+      rows.push(h('ol', { class: 'how-steps' },
+        h('li', {}, h('span', { text: 'Restart your Mac. The vault starts by itself.' })),
+        h('li', {}, h('span', { text: 'If it is still not running, run the installer again. Your keys are kept.' }))));
+      rows.push(h('button', { class: 'btn', type: 'button', text: 'Check again', onclick: function () { refresh(); } }));
+    } else {
+      rows.push(statusRow(true, 'The vault is running', plural(hp.keys || 0, 'key') + ' stored' + (hp.version ? ' · version ' + hp.version : '')));
+      if (hp.outdated) {
+        rows.push(statusRow(false, 'The vault is older than this app', 'Some settings here will not work until you run the installer again. Your keys are kept.'));
+      }
+      rows.push(s.approval.enabled
+        ? statusRow(true, 'Approval on this Mac is on', 'Changes that allow more are confirmed with Touch ID or your Mac password.',
+            h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Turn Off…', onclick: touchOff }))
+        : s.approval.enrolled
+          ? statusRow(false, 'Approval is set up, but this Mac’s key for it is missing', 'Nothing can be approved until it is set up again. You can set it up again, or turn it off.',
+              h('span', { class: 'row-btns' },
+                h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Set Up Again…', onclick: touchOn }),
+                h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Turn Off…', onclick: touchOff })))
+          : statusRow(null, 'Approval on this Mac is off', 'Changes that allow more cannot be made from this app until it is on.',
+              s.approval.supported ? h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Turn On…', onclick: touchOn }) : null));
+    }
+    var out = [h('div', { class: 'sgroup' }, rows)];
+    if (s && (s.unread || []).length) {
+      out.push(h('p', { class: 'note', text: 'Could not be read from the vault just now: ' + s.unread.join(', ') + '.' }));
+    }
+    if (s && (s.alerts || []).length) {
+      out.push(h('div', { class: 'sgroup' }, h('span', { class: 'label', text: 'Alerts' }),
+        s.alerts.map(function (a) { return statusRow(false, a.message, (a.kind || '') + (a.ts ? ' · ' + when(new Date(a.ts * 1000).toISOString()) : '')); }),
+        h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Mark as Seen', onclick: ackAlerts })));
+    }
+    if (s && (s.standins || []).length) {
+      out.push(h('div', { class: 'sgroup' }, h('span', { class: 'label', text: 'Stand-in keys' }),
+        h('p', { class: 'note', text: 'A stand-in key was put into a file in place of a real one, so that a tool reading that file works through the vault. Revoking one stops that tool; the real key is untouched.' }),
+        s.standins.map(function (k) {
+          return statusRow(null, k.key + ' · ' + k.handle, (k.source || 'unknown file') + ' · ' + plural(k.today, 'request') + ' today',
+            h('button', { class: 'btn danger', type: 'button', disabled: state.busy, text: 'Revoke',
+              'aria-label': 'Revoke stand-in key ' + k.handle, onclick: function () { revokeStandin(k); } }));
+        })));
+    }
+    if (s && s.removable) {
+      out.push(h('div', { class: 'sgroup' }, h('span', { class: 'label', text: 'Remove' }), removalBox()));
+    }
+    return h('section', { class: 'list' }, h('div', { class: 'bar' }, h('h1', { class: 'grow', text: 'Status' })),
+      h('div', { class: 'status-page' }, out,
+        state.waiting && state.tab === 'status' ? h('p', { class: 'note', role: 'status', text: state.waiting }) : null));
+  }
   function agentsView() {
     var s = state.setup || { agents: [] };
     return h('section', { class: 'list' },
@@ -1419,6 +1555,10 @@
     document.getElementById('tab-keys').setAttribute('aria-pressed', state.tab === 'keys' ? 'true' : 'false');
     document.getElementById('tab-mon').setAttribute('aria-pressed', state.tab === 'mon' ? 'true' : 'false');
     document.getElementById('tab-agents').setAttribute('aria-pressed', state.tab === 'agents' ? 'true' : 'false');
+    document.getElementById('tab-status').setAttribute('aria-pressed', state.tab === 'status' ? 'true' : 'false');
+    var problems = statusProblems(), sbadge = document.getElementById('count-status');
+    sbadge.textContent = problems ? String(problems) : '';
+    sbadge.className = 'count bad';
     var need = attention(), badge = document.getElementById('count-agents');
     badge.textContent = need.old + need.waiting + need.shadowed ? String(need.old + need.waiting + need.shadowed) : '';
     badge.className = 'count warn';
@@ -1440,7 +1580,8 @@
     if (old) { main.appendChild(old); }
     var bar = pendingBar();
     if (bar) { main.appendChild(bar); }
-    main.appendChild(state.tab === 'keys' ? keysView() : state.tab === 'agents' ? agentsView() : monView());
+    main.appendChild(state.tab === 'keys' ? keysView() : state.tab === 'agents' ? agentsView()
+      : state.tab === 'status' ? statusView() : monView());
   }
 
   function typing() {
@@ -1460,9 +1601,10 @@
   document.getElementById('tab-keys').addEventListener('click', function () { state.tab = 'keys'; render(); });
   document.getElementById('tab-mon').addEventListener('click', function () { state.tab = 'mon'; render(); });
   document.getElementById('tab-agents').addEventListener('click', function () { state.tab = 'agents'; state.wiz.msg = ''; render(); });
+  document.getElementById('tab-status').addEventListener('click', function () { state.tab = 'status'; render(); loadStatus().then(render); });
 
   if (!token) {
-    state.fatal = 'This window is not signed in. Start the app with: agent-keychain ui';
+    state.fatal = 'This window is not signed in. Close it and open Agent Keychain again.';
     render();
     return;
   }
@@ -1473,8 +1615,8 @@
     }, function (err) {
       state.signedOut = err.status === 401;
       state.fatal = err.status === 401
-        ? 'This window is not signed in. Start the app again with: agent-keychain ui'
-        : 'Agent Keychain is not answering. Start it again with: agent-keychain ui';
+        ? 'This window is not signed in. Close it and open Agent Keychain again.'
+        : 'Agent Keychain is not answering. Close this window and open the app again.';
       render();
     });
   }

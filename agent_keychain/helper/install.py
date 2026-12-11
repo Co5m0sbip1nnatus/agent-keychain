@@ -587,9 +587,20 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
     return log
 
 
-def uninstall(lay: Layout, purge_state: bool = False) -> list[str]:
+def uninstall(lay: Layout, purge_state: bool = False, remove_code: bool = False) -> list[str]:
+    """Stop and remove the helper. ``purge_state`` also deletes the stored
+    keys. ``remove_code`` also deletes the installed code and Python, so that
+    nothing of the installation is left but the keys (or, with both, nothing
+    but the helper's empty account)."""
     if os.geteuid() != 0:
         raise PermissionError("helper uninstall must run as root")
+    if remove_code and os.path.lexists(lay.prefix):
+        # Deleting below the prefix as root is only safe if the prefix is what
+        # the installer made: a real folder of root's. A link there, or a
+        # folder someone else owns, could lead the deletion anywhere.
+        st = os.lstat(lay.prefix)
+        if os.path.islink(lay.prefix) or not os.path.isdir(lay.prefix) or st.st_uid != 0:
+            raise PermissionError(f"{lay.prefix} is not a folder owned by root; nothing was removed")
     log = []
     if lay.platform == "darwin":
         path = f"/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist"
@@ -616,7 +627,28 @@ def uninstall(lay: Layout, purge_state: bool = False) -> list[str]:
     if purge_state and os.path.isdir(lay.state_dir):
         shutil.rmtree(lay.state_dir)
         log.append(f"purged {lay.state_dir} (credentials destroyed)")
-    log.append(f"code under {lay.prefix}/versions left in place; the account {lay.helper_user} was not removed")
+    if remove_code:
+        left = []
+        for part in ("current", "versions", "python", "approvers", "run"):
+            target = os.path.join(lay.prefix, part)
+            if os.path.islink(target):
+                os.unlink(target)                       # the link itself, never what it points at
+            elif os.path.isdir(target):
+                shutil.rmtree(target, ignore_errors=True)
+            if os.path.lexists(target):
+                left.append(target)
+        if left:
+            # said, not swallowed: "removed" must mean the code is gone
+            raise OSError("could not remove " + ", ".join(left))
+        log.append(f"removed the code under {lay.prefix}")
+        if not os.path.isdir(lay.state_dir):
+            try:
+                os.rmdir(lay.prefix)                 # only if nothing is left in it
+            except OSError:
+                pass
+        log.append(f"the account {lay.helper_user} was not removed")
+    else:
+        log.append(f"code under {lay.prefix}/versions left in place; the account {lay.helper_user} was not removed")
     return log
 
 

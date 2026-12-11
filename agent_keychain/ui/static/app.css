@@ -295,3 +295,16 @@ label.chk { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .kv-edit { display: flex; align-items: baseline; justify-content: flex-end; gap: 10px; min-width: 0; }
 .rule-edit { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .rule-edit .row-btns { display: flex; gap: 8px; }
+
+/* Status */
+.status-page { display: flex; flex-direction: column; gap: 22px; padding: 20px 24px; max-width: 720px; }
+.sgroup { display: flex; flex-direction: column; gap: 12px; }
+.srow { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; }
+.srow .dot { margin-top: 6px; flex: none; }
+.srow .dot.bad { background: var(--bad); }
+.srow-text { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.srow-text span { font-size: 12px; line-height: 1.5; }
+.removal { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; }
+.removal .row-btns { display: flex; gap: 8px; }
+.sgroup > .btn { align-self: flex-start; }
+.srow .row-btns { display: flex; gap: 8px; flex: none; }

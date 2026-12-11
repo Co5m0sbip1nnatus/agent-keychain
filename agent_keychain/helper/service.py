@@ -288,8 +288,13 @@ class HelperService:
     def hello(self) -> dict:
         from agent_keychain.helper.protocol import PROTOCOL_VERSION
         self.vault.reload()
+        from agent_keychain import __version__
+        from agent_keychain.helper.protocol import OPS
+        # ``package`` and ``ops`` let a newer app tell that this helper is older
+        # than it is, and say so instead of failing on an operation it lacks
         return {"version": PROTOCOL_VERSION, "mode": "helper", "owner_uid": self.owner_uid,
-                "gateway_port": self.gateway_port, "credentials": len(self.vault.list_credentials())}
+                "gateway_port": self.gateway_port, "credentials": len(self.vault.list_credentials()),
+                "package": __version__, "ops": sorted(OPS)}
 
     def list(self) -> list[dict]:
         self.vault.reload()

@@ -294,15 +294,20 @@ def _touch_id(cfg: UiConfig) -> dict:
                 "reason": "Touch ID approval needs the separate-account helper (agent-keychain helper plan)."}
     try:
         approver = cfg.approver_loader()
-        active = {a["id"] for a in cfg.helper_factory().call("approvers") if not a.get("revoked_at")}
+        listed = [a for a in cfg.helper_factory().call("approvers") if not a.get("revoked_at")]
+        active = {a["id"] for a in listed}
+        enrolled = any(a.get("kind") == "secure-enclave" for a in listed)
     except Exception:
-        return {"supported": True, "enabled": False, "reason": "The helper is not answering."}
+        return {"supported": True, "enabled": False, "enrolled": False, "reason": "The helper is not answering."}
     # Only the Secure Enclave device: its signature needs a fingerprint. The
     # demo software key would sign for anything running in this account.
     enabled = (approver is not None and getattr(approver, "kind", "") == "secure-enclave"
                and getattr(approver, "policy", "") == "presence"
                and bool(getattr(approver, "approver_id", None)) and approver.approver_id in active)
-    return {"supported": True, "enabled": enabled, "reason": "" if enabled else _TOUCH_ID_OFF}
+    # ``enrolled``: the helper still accepts a Touch ID approver, whether or
+    # not this app can load the key for it. Enrolled but not enabled means
+    # the key here went missing; that enrollment can still be taken away.
+    return {"supported": True, "enabled": enabled, "enrolled": enrolled, "reason": "" if enabled else _TOUCH_ID_OFF}
 
 
 def _pending(cfg: UiConfig) -> list:
@@ -421,6 +426,168 @@ async def api_state(request: web.Request) -> web.Response:
                 "read_only": cfg.read_only, "read_only_reason": cfg.read_only_reason,
                 "touch_id": _touch_id(cfg), "pending": _pending(cfg)}
     return web.json_response(await asyncio.to_thread(work))
+
+
+# What this app needs from the helper beyond what the first helpers had. One
+# that lacks any of these was installed before this app and is said to be older.
+_NEEDS_OPS = ("audit_retention", "set_audit_retention", "set_domains", "set_rate_limit")
+
+
+def _status(cfg: UiConfig) -> dict:
+    """What a person needs to know to tell whether this installation is
+    working, and the few things about it they can change from here."""
+    from agent_keychain.helper import install as hinst
+    out = {"version": __version__, "mode": "helper" if cfg.helper_factory is not None else "local",
+           "helper": None, "approval": _touch_id(cfg), "standins": [], "alerts": [],
+           "app_installed": os.path.isdir(hinst.APP_BUNDLE), "removable": cfg.root_call is not None}
+    if cfg.helper_factory is None:
+        return out
+    try:
+        helper = cfg.helper_factory()
+        hello = helper.call("hello")
+    except Exception as exc:
+        out["helper"] = {"answering": False, "reason": getattr(exc, "code", type(exc).__name__)}
+        return out
+    ops = hello.get("ops") if isinstance(hello.get("ops"), list) else []
+    out["helper"] = {"answering": True, "version": str(hello.get("package") or ""), "keys": hello.get("credentials"),
+                     "outdated": any(op not in ops for op in _NEEDS_OPS)}
+    # Each list on its own: one that cannot be read must not empty the other,
+    # and an unread list is said to be unread, not shown as "none".
+    out["unread"] = []
+    try:
+        out["standins"] = [{"handle": str(k.get("handle", "")), "key": str(k.get("credential", "")),
+                            "source": str(k.get("source", ""))[:200], "requests": k.get("request_count") or 0,
+                            "today": (k.get("today") or {}).get("requests") or 0}
+                           for k in helper.call("keys") or [] if not k.get("revoked")][:100]
+    except Exception:
+        out["unread"].append("stand-in keys")
+    try:
+        out["alerts"] = [{"ts": a.get("ts"), "kind": str(a.get("kind", ""))[:40], "message": str(a.get("message", ""))[:300]}
+                         for a in helper.call("alerts") or []][:50]
+    except Exception:
+        out["unread"].append("alerts")
+    return out
+
+
+async def api_status(request: web.Request) -> web.Response:
+    return web.json_response(await asyncio.to_thread(_status, request.app[CFG]))
+
+
+async def api_touch_id_disable(request: web.Request) -> web.Response:
+    """Stop this Mac's Touch ID or password from approving changes. From then
+    on, changes that allow more need an administrator in a terminal. macOS
+    asks for the administrator password, as for turning it on."""
+    cfg: UiConfig = request.app[CFG]
+
+    def work():
+        if cfg.helper_factory is None or cfg.root_call is None:
+            raise _UiError(409, _touch_id(cfg)["reason"])
+        from agent_keychain.approvers import touch_id
+        with _touch_lock:
+            # What counts is what the helper has enrolled, not whether this
+            # Mac's key can be loaded right now: a key that has gone missing
+            # here must not leave its enrollment standing and called "off".
+            enrolled = [a for a in cfg.helper_factory().call("approvers") or []
+                        if not a.get("revoked_at") and a.get("kind") == "secure-enclave"]
+            if enrolled:
+                try:
+                    cfg.root_call("disable")
+                except touch_id.SetupError as exc:
+                    raise _UiError(403 if "Cancelled" in str(exc) else 409, str(exc))
+        return {"touch_id": _touch_id(cfg)}
+    try:
+        return web.json_response(await asyncio.to_thread(work))
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+
+
+async def api_standin_revoke(request: web.Request) -> web.Response:
+    """Stop a stand-in key from working. The tool that was given it stops
+    being able to use the real key through it; the real key is untouched.
+    Taking access away needs nobody's approval."""
+    cfg: UiConfig = request.app[CFG]
+    handle = request.match_info["handle"]
+    if cfg.helper_factory is None:
+        return _err(409, "Stand-in keys are managed by the helper.")
+    try:
+        done = await asyncio.to_thread(lambda: cfg.helper_factory().call("revoke_key", handle=handle))
+    except Exception as exc:
+        code = getattr(exc, "code", type(exc).__name__)
+        return _err(404 if code in ("not_found", "ambiguous") else 502,
+                    "No active stand-in key matches that." if code in ("not_found", "ambiguous")
+                    else f"The helper refused or did not answer ({code}).")
+    return web.json_response({"revoked": str(done.get("handle", handle))})
+
+
+async def api_alerts_ack(request: web.Request) -> web.Response:
+    """Mark the helper's alerts as seen. An alert is how the helper tells the
+    human something happened; clearing them is the human's to do, so it is
+    approved like a change."""
+    cfg: UiConfig = request.app[CFG]
+    if cfg.helper_factory is None:
+        return _err(409, "Alerts come from the helper.")
+    try:
+        await asyncio.to_thread(_approved_change, cfg, "ack_alerts", {}, {})
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    return web.json_response({"acknowledged": True})
+
+
+async def api_uninstall(request: web.Request) -> web.Response:
+    """Remove Agent Keychain from this Mac: first what it put into the user's
+    own agents (their registrations and the guard hook), then, after the
+    administrator dialog, the helper, its code and the app. The stored keys
+    are deleted only if asked for in so many words."""
+    cfg: UiConfig = request.app[CFG]
+    body = await _json_body(request)
+    purge = body.get("delete_keys") is True
+    if purge and body.get("confirm") != "DELETE":
+        return _err(400, "Type DELETE to confirm deleting the stored keys.")
+    if cfg.root_call is None:
+        return _err(409, "This installation is removed from a terminal (see the README).")
+
+    def work():
+        from agent_keychain.approvers import touch_id
+        from agent_keychain.ui import setup
+        # Loaded now, used afterwards: when this app runs from the installed
+        # copy, the administrator step deletes the very files these come from.
+        import contextlib, io                                   # noqa: E401,F401
+        from agent_keychain import cli                          # noqa: F401
+        notes = []
+        try:
+            result = cfg.root_call("remove-all" if purge else "remove")
+        except touch_id.SetupError as exc:
+            raise _UiError(403 if "Cancelled" in str(exc) else 409, str(exc))
+        # only once the helper is really gone: taking the agents' set-up away
+        # first would leave them without it if the administrator dialog is cancelled
+        for agent in setup.AGENTS:
+            try:
+                (cfg.disconnect_agent or (lambda a: setup.disconnect(a, cfg.setup_home)))(agent.id)
+            except Exception:
+                notes.append(f"{agent.label} still lists Agent Keychain; remove it there by hand.")
+        try:
+            _remove_hook()
+        except Exception:
+            notes.append("The Claude Code guard hook could not be removed; remove it from Claude Code's settings.")
+        return {"removed": True, "keys_deleted": bool(isinstance(result, dict) and result.get("purged")), "notes": notes}
+    try:
+        return web.json_response(await asyncio.to_thread(work))
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+
+
+def _remove_hook() -> None:
+    import contextlib
+    import io
+    from agent_keychain import cli
+    with contextlib.redirect_stdout(io.StringIO()):
+        cli.cmd_uninstall(None)
 
 
 async def api_touch_id_enable(request: web.Request) -> web.Response:
@@ -1322,6 +1489,11 @@ def create_app(cfg: UiConfig) -> web.Application:
     app.router.add_put("/api/keys/{name}/secret", api_replace_secret)
     app.router.add_put("/api/keys/{name}/rules", api_set_rule)
     app.router.add_post("/api/touch-id/enable", api_touch_id_enable)
+    app.router.add_post("/api/touch-id/disable", api_touch_id_disable)
+    app.router.add_get("/api/status", api_status)
+    app.router.add_post("/api/standins/{handle}/revoke", api_standin_revoke)
+    app.router.add_post("/api/alerts/ack", api_alerts_ack)
+    app.router.add_post("/api/uninstall", api_uninstall)
     app.router.add_post("/api/approvals/{id}/{decision:approve|deny}", api_decide)
     app.router.add_delete("/api/keys/{name}", api_delete_key)
     app[FINDINGS] = {}

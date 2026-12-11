@@ -20,9 +20,19 @@ from typing import Callable
 from agent_keychain.approvers import enroll_root
 
 INSTALLED_PYTHON = "/Library/Application Support/agent-keychain/current/venv/bin/python"
-ACTIONS = ("enable", "disable")
 PROMPT = ("Agent Keychain wants to change whether this Mac's Touch ID or login password "
           "can approve changes to your keys.")
+# What the administrator dialog may run: a fixed module of the installed copy
+# with one fixed argument, and the sentence the human reads.
+_STEPS = {
+    "enable": ("agent_keychain.approvers.enroll_root", "enable", PROMPT),
+    "disable": ("agent_keychain.approvers.enroll_root", "disable", PROMPT),
+    "remove": ("agent_keychain.helper.remove_root", "keep",
+               "Agent Keychain wants to remove itself from this Mac. Your stored keys are kept."),
+    "remove-all": ("agent_keychain.helper.remove_root", "purge",
+                   "Agent Keychain wants to remove itself from this Mac and delete all stored keys."),
+}
+ACTIONS = tuple(_STEPS)
 
 
 class SetupError(Exception):
@@ -35,7 +45,8 @@ def _command(action: str) -> list:
     # Never the working copy: only the root-owned interpreter and package, isolated (-I).
     if not os.path.isfile(INSTALLED_PYTHON):
         raise SetupError("The helper is not installed on this Mac (agent-keychain helper plan).")
-    return [INSTALLED_PYTHON, "-I", "-m", "agent_keychain.approvers.enroll_root", action]
+    module, argument, _ = _STEPS[action]
+    return [INSTALLED_PYTHON, "-I", "-m", module, argument]
 
 
 def _result(proc) -> dict:
@@ -60,7 +71,7 @@ def gui_root_call(action: str) -> dict:
     import shlex
     command = " ".join(shlex.quote(part) for part in _command(action))
     escaped = command.replace("\\", "\\\\").replace('"', '\\"')
-    script = f'do shell script "{escaped}" with prompt "{PROMPT}" with administrator privileges'
+    script = f'do shell script "{escaped}" with prompt "{_STEPS[action][2]}" with administrator privileges'
     try:
         proc = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=180)
     except subprocess.TimeoutExpired:

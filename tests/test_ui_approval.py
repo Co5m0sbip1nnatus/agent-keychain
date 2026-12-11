@@ -83,7 +83,7 @@ def test_toggle_needs_touch_id_to_be_enrolled(app):
         r = await c.put("/api/keys/gh/approval", headers=AUTH, json={"mode": "per-request"})
         return state, r.status, await r.json()
     state, status, body = run(scenario)
-    assert state["touch_id"] == {"supported": True, "enabled": False, "reason": ui._TOUCH_ID_OFF}
+    assert state["touch_id"] == {"supported": True, "enabled": False, "enrolled": False, "reason": ui._TOUCH_ID_OFF}
     enroll()
     device.policy = "biometry"            # enrolled, but with a fingerprint-only key: set up again on next change
     state = run(scenario)[0]
@@ -133,7 +133,7 @@ def test_first_use_sets_approval_up_from_the_app(daemon, enrollment):
             await c.close()
     before, cancelled, cancelled_body, first, state, again, no_token, on, off = asyncio.run(main())
     assert before == 428 and cancelled == 409 and "Cancelled" in cancelled_body["error"]
-    assert first == 200 and state == {"supported": True, "enabled": True, "reason": ""}
+    assert first == 200 and state == {"supported": True, "enabled": True, "enrolled": True, "reason": ""}
     assert (again, no_token, on, off) == (200, 401, 200, 200)
     assert calls == ["cancelled", "enable"] and made == [OWNER]          # set up exactly once
     assert _mode(daemon) == "quiet"
