@@ -48,6 +48,8 @@ CLIENT_GROUP = "agentkeychain"
 LAUNCHD_LABEL = "com.agent-keychain.helper"
 SYSTEMD_SERVICE = "agent-keychain"
 CONFIG_DIR = "/etc/agent-keychain"
+APP_BUNDLE = "/Applications/Agent Keychain.app"
+APP_BUNDLE_ID = "com.agent-keychain.app"
 MODE_FILE = os.path.join(CONFIG_DIR, "helper.json")
 RUNTIME_FILE = os.path.join(CONFIG_DIR, "runtime.json")
 
@@ -244,6 +246,24 @@ def interpreter_exposure(python: str) -> list[str]:
     return exposed
 
 
+def path_exposure(path: str) -> Optional[str]:
+    """The first place along ``path`` (the file, then each folder above it)
+    that an account other than root can change, or None. A file is only as
+    trustworthy as every folder it is reached through: whoever can rename
+    things in one of them chooses what the path leads to."""
+    for start in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
+        node = start
+        while node and node != "/":
+            try:
+                stats = (os.lstat(node), os.stat(node))
+            except OSError:
+                return node
+            if any(_modifiable(st) for st in stats) or _acl_grants_write(node):
+                return node
+            node = os.path.dirname(node)
+    return None
+
+
 def _modifiable(st: os.stat_result) -> bool:
     """Can an account other than root change this file or directory?"""
     if st.st_uid != 0 or st.st_mode & 0o002:
@@ -320,9 +340,55 @@ def plan(lay: Layout, python: Optional[str] = None) -> list[str]:
     return steps
 
 
+def app_info_plist(lay: Layout) -> dict:
+    return {
+        "CFBundleName": "Agent Keychain", "CFBundleDisplayName": "Agent Keychain",
+        "CFBundleIdentifier": APP_BUNDLE_ID, "CFBundleExecutable": "Agent Keychain",
+        "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleShortVersionString": lay.version, "CFBundleVersion": lay.version,
+        "LSMinimumSystemVersion": "12.0", "NSHighResolutionCapable": True,
+    }
+
+
+def app_launcher(lay: Layout) -> str:
+    """What the app in /Applications runs: the root-owned copy of this
+    package, through the ``current`` link so an update needs no new bundle.
+    ``-I`` keeps the user's environment and working directory out of it."""
+    return ("#!/bin/sh\n"
+            f"exec '{lay.python}' -I -c 'import sys; from agent_keychain.ui.app import run_app; sys.exit(run_app())'\n")
+
+
+def install_app_bundle(lay: Layout, bundle: str = APP_BUNDLE) -> None:
+    """Assemble the app that opens from Applications or the Dock. Everything
+    in it is root-owned, so its contents cannot be edited by the user's
+    account. That is not a guarantee about what opens: /Applications itself
+    is writable by administrators, so an administrator's account (or an agent
+    running as one) can put another app under the same name. The app is a
+    convenience, not what approvals rest on: those are confirmed in the
+    system prompt of the root-owned signer."""
+    macos = os.path.join(bundle, "Contents", "MacOS")
+    if os.path.lexists(bundle):
+        if os.path.islink(bundle) or not os.path.isdir(bundle):
+            raise PermissionError(f"{bundle} exists and is not an app; move it away and install again")
+        shutil.rmtree(bundle)
+    os.makedirs(macos, mode=0o755)
+    with open(os.path.join(bundle, "Contents", "Info.plist"), "wb") as f:
+        plistlib.dump(app_info_plist(lay), f)
+    exe = os.path.join(macos, "Agent Keychain")
+    with open(exe, "w") as f:
+        f.write(app_launcher(lay))
+    os.chmod(exe, 0o755)
+    _chown_tree(bundle, 0, 0)
+    _chmod_tree(bundle, 0o755, 0o644, keep_exec=True)
+
+
 def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False, dry_run: bool = False,
-            python: Optional[str] = None) -> list[str]:
-    """Perform the installation. Returns the log of actions. Requires root."""
+            python: Optional[str] = None, signer: Optional[str] = None, app: bool = False) -> list[str]:
+    """Perform the installation. Returns the log of actions. Requires root.
+
+    ``signer`` is a prebuilt approval signer to install instead of compiling
+    one here (a Mac without developer tools has no compiler). ``app`` also
+    installs what the app window needs and puts the app in /Applications."""
     if os.geteuid() != 0 and not dry_run:
         raise PermissionError("helper install must run as root: sudo agent-keychain helper install")
     log: list[str] = []
@@ -339,6 +405,18 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
     base_python = python or sys.executable
     if python and not os.path.isfile(python):
         raise FileNotFoundError(f"--python {python}: no such interpreter")
+    if signer and (os.path.islink(signer) or not os.path.isfile(signer)):
+        raise FileNotFoundError(f"--signer {signer}: not a regular file")
+    if signer and not dry_run:
+        # This file becomes the program that asks the human for Touch ID and
+        # whose answer the helper believes. Unlike the wheels it is not
+        # re-checked after copying, so it must come from where only root can
+        # put or swap files (the installer's own staging folder is such a place).
+        weak = path_exposure(signer)
+        if weak:
+            raise PermissionError(f"--signer {signer} can be changed by an account other than root (at {weak}); "
+                                  "use the installer, or leave --signer out to compile it here")
+    requirement = f"agent-keychain{'[app]' if app else ''}=={lay.version}"
     exposed = interpreter_exposure(base_python)
     if exposed:
         warning = INTERPRETER_WARNING.format(paths="\n".join(f"    {p}" for p in exposed))
@@ -387,7 +465,7 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
     run([base_python, "-m", "venv", lay.venv])
     pip = os.path.join(lay.venv, "bin", "pip")
     if online:
-        run([pip, "install", "--no-cache-dir", "--only-binary=:all:", f"agent-keychain=={lay.version}"])
+        run([pip, "install", "--isolated", "--no-cache-dir", "--only-binary=:all:", requirement])
     else:
         if not wheelhouse or not os.path.isdir(wheelhouse):
             raise FileNotFoundError("offline install needs --wheelhouse DIR (build one with "
@@ -412,8 +490,10 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
         # --force-reinstall: installing over an existing venv of the SAME version
         # must replace the code with what was just verified, not keep whatever
         # was there ("requirement already satisfied").
-        run([pip, "install", "--no-cache-dir", "--no-index", "--only-binary=:all:", "--force-reinstall",
-             "--find-links", staging if not dry_run else wheelhouse, f"agent-keychain=={lay.version}"])
+        # --isolated: under sudo, HOME can still be the user's, and a pip
+        # configuration file there could add another place to find packages.
+        run([pip, "install", "--isolated", "--no-cache-dir", "--no-index", "--only-binary=:all:", "--force-reinstall",
+             "--find-links", staging if not dry_run else wheelhouse, requirement])
     if not dry_run:
         _chown_tree(lay.code_dir, 0, 0)
         _chmod_tree(lay.code_dir, 0o755, 0o644, keep_exec=True)
@@ -427,7 +507,15 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
 
     # 2b. approver signer (macOS): compiled into the root-owned code dir so the
     # binary that asks for Touch ID is not something the user account can swap
-    if lay.platform == "darwin" and shutil.which("swiftc"):
+    if lay.platform == "darwin" and signer:
+        target = os.path.join(lay.code_dir, "bin", "akc-approver")
+        if not dry_run:
+            os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+            shutil.copyfile(signer, target)
+            os.chown(target, 0, 0)
+            os.chmod(target, 0o755)
+        log.append(f"installed approver signer {target}")
+    elif lay.platform == "darwin" and shutil.which("swiftc"):
         signer = os.path.join(lay.code_dir, "bin", "akc-approver")
         if not dry_run:
             from agent_keychain.approvers.secure_enclave import build_signer
@@ -440,6 +528,12 @@ def install(lay: Layout, wheelhouse: Optional[str] = None, online: bool = False,
                 log.append(f"approver signer not built ({type(exc).__name__}); `agent-keychain approver setup` can build one")
         else:
             log.append(f"would build Secure Enclave approver signer {signer}")
+
+    # 2c. the app in /Applications (macOS): a root-owned launcher for the code above
+    if app and lay.platform == "darwin":
+        if not dry_run:
+            install_app_bundle(lay)
+        log.append(f"app {APP_BUNDLE}")
 
     # 3. state + run dirs
     if not dry_run:
@@ -504,6 +598,9 @@ def uninstall(lay: Layout, purge_state: bool = False) -> list[str]:
         if os.path.exists(p):
             os.remove(p)
             log.append(f"removed {p}")
+    if lay.platform == "darwin" and os.path.isdir(APP_BUNDLE) and not os.path.islink(APP_BUNDLE):
+        shutil.rmtree(APP_BUNDLE)
+        log.append(f"removed {APP_BUNDLE}")
     if purge_state and os.path.isdir(lay.state_dir):
         shutil.rmtree(lay.state_dir)
         log.append(f"purged {lay.state_dir} (credentials destroyed)")

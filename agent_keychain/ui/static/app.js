@@ -325,11 +325,14 @@
         kv('Last used', ago(k.last_used))),
       h('div', { class: 'group' },
         h('span', { class: 'label', text: 'Controls' }),
+        // On means the key can be used: the usual state. Switching it off is
+        // immediate; switching it back on gives access back, so it is approved.
         h('div', { class: 'switch-row' },
-          h('span', { id: 'lbl-off', text: 'Disable this key' }),
-          h('button', { class: 'switch', role: 'switch', 'aria-checked': k.disabled ? 'true' : 'false',
-            'aria-labelledby': 'lbl-off', disabled: ro,
+          h('span', { id: 'lbl-on', text: 'Allow requests with this key' }),
+          h('button', { class: 'switch', role: 'switch', 'aria-checked': k.disabled ? 'false' : 'true',
+            'aria-labelledby': 'lbl-on', disabled: ro || state.busy,
             onclick: function () { setDisabled(k, !k.disabled); } })),
+        k.disabled ? h('p', { class: 'note', text: 'Requests with this key are blocked. Switching it back on needs your approval.' }) : null,
         approvalControls(k)),
       ro ? h('p', { class: 'note', text: state.info.read_only_reason }) : null,
       h('div', { class: 'panel-foot' },
@@ -1016,15 +1019,39 @@
       })),
       h('div', { class: 'how' }, h('b', { text: 'How to restart a session' }), howSteps((HOW[a.id] || HOW.codex).restart)));
   }
+  // Folders where an older Claude Code setting under our name wins over the
+  // one this app made: sessions there do not reach the vault.
+  function wizUnshadow(row) {
+    state.wiz.busy = true; state.wiz.msg = ''; render();
+    api('POST', '/api/setup/unshadow', { path: row.path }).then(function (d) {
+      state.setup = d.setup; state.wiz.busy = false; lastShown = ''; toast('Removed the old setting for ' + row.folder); render();
+    }, wizFail);
+  }
+  function shadowBox(a) {
+    var rows = a.shadowed || [];
+    if (!rows.length) { return null; }
+    return h('div', { class: 'restart' },
+      h('b', { text: rows.length === 1 ? 'One folder uses an older setting' : rows.length + ' folders use an older setting' }),
+      h('p', { text: 'In ' + (rows.length === 1 ? 'this folder' : 'these folders') + ', an older ' + a.label + ' setting named agent-keychain replaces the one above, so sessions there don’t reach the vault.' }),
+      h('ul', {}, rows.map(function (x) {
+        return h('li', {}, h('span', { class: 'mono wrap grow', text: x.folder }),
+          x.where === 'local'
+            ? h('button', { class: 'link strong', type: 'button', disabled: state.wiz.busy, text: 'Remove old setting',
+                'aria-label': 'Remove the old setting for ' + x.folder, onclick: function () { wizUnshadow(x); } })
+            : h('span', { class: 'note', text: 'Delete the agent-keychain entry in its .mcp.json' }));
+      })),
+      h('p', { text: 'Then restart any session open in that folder.' }));
+  }
   function attention() {
-    var agents = (state.setup && state.setup.agents) || [], old = 0, waiting = 0, names = [];
+    var agents = (state.setup && state.setup.agents) || [], old = 0, waiting = 0, names = [], shadowed = 0;
     agents.forEach(function (a) {
       var n = (a.old_sessions || []).length;
+      shadowed += (a.shadowed || []).length;
       old += n;
       if (n) { names.push(a.label); }
       if (a.installed && a.configured && !a.connected && !a.unseen) { waiting += 1; }
     });
-    return { old: old, waiting: waiting, label: names.length === 1 ? names[0] + ' ' : '' };
+    return { old: old, waiting: waiting, shadowed: shadowed, label: names.length === 1 ? names[0] + ' ' : '' };
   }
   function agentRow(a) {
     var w = state.wiz, working = w.busy && w.chosen === a.id;
@@ -1047,6 +1074,7 @@
       // set up longer ago than audit records are kept: no connection record is left to show
       return h('div', { class: 'wiz-agent' },
         head(a.label + ' is set up.', 'muted', 'No session seen in the kept history. It is checked again when a new session starts.', null),
+        shadowBox(a),
         inSetup() ? null : h('button', { class: 'link', type: 'button', disabled: w.busy, text: 'Remove from ' + a.label,
           onclick: function () { wizDisconnect(a); } }));
     }
@@ -1055,12 +1083,14 @@
         head(a.label + ' is set up.', 'ok', 'New sessions use Agent Keychain automatically in any project.',
           h('span', { class: 'badge ok', text: '✓ Set up' })),
         restartBox(a),
+        shadowBox(a),
         inSetup() ? null : h('button', { class: 'link', type: 'button', disabled: w.busy, text: 'Remove from ' + a.label,
           onclick: function () { wizDisconnect(a); } }));
     }
     if (waiting) {
       return h('div', { class: 'wiz-agent open' },
         head(a.label + ' was added. One thing left to do:', 'muted', '', null),
+        shadowBox(a),
         howSteps((HOW[a.id] || HOW.codex).start),
         h('div', { class: 'waiting' }, spinner(),
           h('span', { class: 'grow', text: 'Waiting for a new ' + a.label + ' session… This page continues by itself.' }),
@@ -1084,6 +1114,11 @@
   }
   function restartNotice() {
     var n = attention();
+    if (!n.old && n.shadowed) {
+      return h('div', { class: 'notice', role: 'status' }, h('span', { class: 'dot', 'aria-hidden': 'true' }),
+        h('span', { text: 'In ' + plural(n.shadowed, 'folder') + ', an older setting keeps sessions from reaching the vault.' }),
+        h('button', { class: 'link', type: 'button', text: 'View in Agents', onclick: function () { state.tab = 'agents'; render(); } }));
+    }
     if (!n.old) { return null; }
     return h('div', { class: 'notice', role: 'status' }, h('span', { class: 'dot', 'aria-hidden': 'true' }),
       h('span', { text: plural(n.old, n.label + 'session') + (n.old === 1 ? ' needs' : ' need') + ' restarting to use vault keys.' }),
@@ -1221,7 +1256,7 @@
     document.getElementById('tab-mon').setAttribute('aria-pressed', state.tab === 'mon' ? 'true' : 'false');
     document.getElementById('tab-agents').setAttribute('aria-pressed', state.tab === 'agents' ? 'true' : 'false');
     var need = attention(), badge = document.getElementById('count-agents');
-    badge.textContent = need.old + need.waiting ? String(need.old + need.waiting) : '';
+    badge.textContent = need.old + need.waiting + need.shadowed ? String(need.old + need.waiting + need.shadowed) : '';
     badge.className = 'count warn';
     var foot = document.getElementById('side-foot');
     foot.textContent = '';

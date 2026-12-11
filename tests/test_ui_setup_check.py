@@ -95,3 +95,63 @@ def test_cancel_takes_the_registration_out_again(monkeypatch, tmp_path):
     # nothing of ours registered: nothing is run, so an entry someone else made stays
     assert setup.disconnect("claude-code", str(tmp_path)) == {"agent": "claude-code", "configured": False}
     assert len(ran) == 1
+
+
+def test_folders_where_another_setting_takes_our_place(tmp_path, monkeypatch):
+    """Claude Code prefers a folder's own entry over the account-wide one this
+    app writes. An entry under our name that starts something else is found;
+    one identical to ours, or under another name, is not."""
+    import json
+    from agent_keychain.ui import setup
+    home = tmp_path / "home"
+    ours = {"command": "/py", "args": ["-m", setup.SERVER_MODULE]}
+    stale = {"command": "python", "args": ["src/mcp_server/server.py"]}
+    folders = {n: home / "projects" / n for n in ("local", "project", "same", "clean", "both")}
+    for f in folders.values():
+        f.mkdir(parents=True)
+    (folders["project"] / ".mcp.json").write_text(json.dumps({"mcpServers": {setup.SERVER_NAME: stale}}))
+    (folders["both"] / ".mcp.json").write_text(json.dumps({"mcpServers": {setup.SERVER_NAME: stale}}))
+    (folders["clean"] / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": stale}}))
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {setup.SERVER_NAME: ours},
+        "projects": {
+            str(folders["local"]): {"mcpServers": {setup.SERVER_NAME: stale}},
+            str(folders["project"]): {},
+            str(folders["same"]): {"mcpServers": {setup.SERVER_NAME: ours}},
+            str(folders["clean"]): {"mcpServers": {"other": stale}},
+            str(folders["both"]): {"mcpServers": {setup.SERVER_NAME: stale}},
+            str(home / "gone"): {"mcpServers": {setup.SERVER_NAME: stale}},
+        }}))
+    found = {r["folder"]: r["where"] for r in setup.shadowed(str(home))}
+    assert found == {"~/projects/local": "local", "~/projects/project": "project", "~/projects/both": "local"}
+
+    # the same command with another environment starts other code: also found
+    data = json.loads((home / ".claude.json").read_text())
+    data["projects"][str(folders["same"])]["mcpServers"][setup.SERVER_NAME] = {**ours, "env": {"PYTHONPATH": "/tmp/x"}}
+    # and many records of folders that no longer exist do not use up the limit
+    data["projects"] = {**{str(home / f"gone{i}"): {} for i in range(setup.MAX_SHADOW_FOLDERS + 5)}, **data["projects"]}
+    (home / ".claude.json").write_text(json.dumps(data))
+    assert {r["folder"] for r in setup.shadowed(str(home))} == set(found) | {"~/projects/same"}
+    data["projects"][str(folders["same"])]["mcpServers"][setup.SERVER_NAME] = ours
+    (home / ".claude.json").write_text(json.dumps(data))
+
+    # removal goes through Claude Code's own tool, in that folder, for local entries only
+    calls = []
+
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+    monkeypatch.setattr(setup, "_which", lambda b: "/bin/claude")
+    monkeypatch.setattr(setup, "_run", lambda cmd, cwd=None: calls.append((cmd, cwd)) or Done())
+    setup.unshadow(str(folders["local"]), str(home))
+    assert calls == [(["/bin/claude", "mcp", "remove", "--scope", "local", setup.SERVER_NAME], str(folders["local"]))]
+    for refused in (folders["project"], folders["clean"], tmp_path):
+        try:
+            setup.unshadow(str(refused), str(home))
+        except setup.SetupError:
+            continue
+        raise AssertionError(f"must not touch {refused}")
+    assert len(calls) == 1
+
+    # without our own registration there is nothing to be shadowed
+    (home / ".claude.json").write_text(json.dumps({"projects": {str(folders["local"]): {"mcpServers": {setup.SERVER_NAME: stale}}}}))
+    assert setup.shadowed(str(home)) == []

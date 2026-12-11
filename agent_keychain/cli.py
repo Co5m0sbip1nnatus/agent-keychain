@@ -898,7 +898,7 @@ def cmd_helper(args):
     if action == "install":
         try:
             log = hinst.install(lay, wheelhouse=args.wheelhouse, online=args.online, dry_run=args.dry_run,
-                                python=args.python)
+                                python=args.python, signer=args.signer, app=args.app)
         except (PermissionError, FileNotFoundError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -1631,6 +1631,10 @@ def main():
     p_helper.add_argument("--python", default=None,
                           help="install: the Python the helper runs on (use a root-owned one; default: this interpreter)")
     p_helper.add_argument("--dry-run", dest="dry_run", action="store_true", help="install: print the commands only")
+    p_helper.add_argument("--signer", default=None,
+                          help="install: a prebuilt approval signer to install instead of compiling one (macOS)")
+    p_helper.add_argument("--app", action="store_true",
+                          help="install: also install the app window's requirements and put the app in /Applications")
     p_helper.add_argument("--purge", action="store_true", help="uninstall: also delete the helper's state (credentials)")
     p_helper.add_argument("--keep-source", dest="keep_source", action="store_true",
                           help="migrate: leave the user-mode copies in place (default: remove after verification)")

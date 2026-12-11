@@ -123,6 +123,8 @@ class UiConfig:
     find_keys: Optional[Callable] = None
     list_sessions: Optional[Callable] = None     # tests: the agent sessions open right now
     list_processes: Optional[Callable] = None    # tests: this account's processes
+    list_shadowed: Optional[Callable] = None     # tests: folders where another setting takes our place
+    unshadow: Optional[Callable] = None
     events_cap: int = 5000                       # most events events_reader returns (the helper's MAX_AUDIT_EVENTS)
 
 
@@ -868,6 +870,13 @@ def _setup_view(cfg: UiConfig) -> dict:
     for a in agents:
         a["old_sessions"] = old.get(a["id"], []) if a["connected"] else []
         mark = since.get(a["id"], "")
+        a["shadowed"] = []
+        if a["id"] == "claude-code" and a.get("configured"):
+            try:
+                rows = (cfg.list_shadowed or setup.shadowed)(cfg.setup_home)
+            except Exception:
+                rows = []
+            a["shadowed"] = [{"folder": r["folder"], "path": r["path"], "where": r["where"]} for r in rows]
         a["unseen"] = bool(horizon and a.get("configured") and not a["connected"] and mark and mark < horizon)
     return {"needed": not done, "helper": {"answering": answering}, "approval": _touch_id(cfg),
             "agents": agents, "connected": any(a["connected"] for a in agents)}
@@ -916,6 +925,21 @@ async def api_setup_disconnect(request: web.Request) -> web.Response:
     except setup.SetupError as exc:
         return _err(409, str(exc))
     return web.json_response({"result": result, "setup": await asyncio.to_thread(_setup_view, cfg)})
+
+
+async def api_setup_unshadow(request: web.Request) -> web.Response:
+    """Remove a per-folder Claude Code setting that takes our place there."""
+    from agent_keychain.ui import setup
+    cfg: UiConfig = request.app[CFG]
+    body = await _json_body(request)
+    path = body.get("path")
+    if not isinstance(path, str) or not path:
+        return _err(400, "Choose a folder.")
+    try:
+        await asyncio.to_thread(cfg.unshadow or setup.unshadow, path, cfg.setup_home)
+    except setup.SetupError as exc:
+        return _err(409, str(exc))
+    return web.json_response({"setup": await asyncio.to_thread(_setup_view, cfg)})
 
 
 def _install_hook() -> None:
@@ -1019,6 +1043,7 @@ def create_app(cfg: UiConfig) -> web.Application:
         app.cleanup_ctx.append(_local_pruning)        # with a helper, the helper does this for its own log
     app.router.add_post("/api/setup/connect", api_setup_connect)
     app.router.add_post("/api/setup/disconnect", api_setup_disconnect)
+    app.router.add_post("/api/setup/unshadow", api_setup_unshadow)
     app.router.add_post("/api/setup/scan", api_setup_scan)
     app.router.add_post("/api/setup/import/{id}", api_setup_import)
     app.router.add_post("/api/setup/finish", api_setup_finish)

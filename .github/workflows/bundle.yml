@@ -1,0 +1,70 @@
+name: Build macOS installer
+
+# MANUAL ONLY. Builds what the one-command installer downloads and attaches
+# it to an existing GitHub release:
+#   agent-keychain-<version>-macos-arm64.tar.gz
+#   agent-keychain-<version>-macos-x86_64.tar.gz
+#   install.sh   (generated with the SHA-256 of both bundles written into it)
+#
+# The release for the tag must already exist. The version in pyproject.toml
+# at that tag is the version that is built.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach to (for example v1.17.0)"
+        required: true
+
+jobs:
+  bundle:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15            # Apple silicon
+            arch: arm64
+          - runner: macos-15-intel      # Intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build bundle
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          python scripts/build_bundle.py bundle out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.arch }}
+          path: out/*
+
+  installer:
+    needs: bundle
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Generate install.sh
+        run: |
+          arm64=$(cut -d' ' -f1 out/*-macos-arm64.tar.gz.sha256)
+          x86_64=$(cut -d' ' -f1 out/*-macos-x86_64.tar.gz.sha256)
+          python scripts/build_bundle.py installer out --arm64 "$arm64" --x86_64 "$x86_64"
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: gh release upload "$TAG" out/*.tar.gz out/install.sh --clobber

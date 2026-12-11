@@ -79,8 +79,8 @@ def _which(binary: str) -> Optional[str]:
     return shutil.which(binary, path=path)
 
 
-def _run(cmd: list) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+def _run(cmd: list, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, cwd=cwd)
 
 
 def _atomic_json(path: str, data: dict) -> None:
@@ -258,6 +258,75 @@ def disconnect(agent_id: str, home: Optional[str] = None) -> dict:
         data["mcpServers"].pop(SERVER_NAME, None)
         _atomic_json(path, data)
     return {"agent": agent.id, "configured": configured(agent, home)}
+
+
+# --- folders where another setting takes our place --------------------------------------
+#
+# Claude Code reads MCP servers from three places and, for one name, uses the
+# most specific: a setting kept for one folder ("local"), then the folder's
+# own .mcp.json ("project"), then the account-wide one this app writes. An
+# older entry under our name in either of the first two wins in that folder,
+# so sessions there start something else (or nothing) while the app, looking
+# at the account-wide entry, would call the agent set up.
+
+MAX_SHADOW_FOLDERS = 300
+
+
+def _short(path: str, home: str) -> str:
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def shadowed(home: Optional[str] = None) -> list:
+    """Folders in which Claude Code would not use our registration, each with
+    where the other entry is: "local" (kept by Claude Code for that folder;
+    this app can remove it) or "project" (the folder's .mcp.json, which may
+    be shared with other people and is left to the user)."""
+    home = home or os.path.expanduser("~")
+    ours = registered(_BY_ID["claude-code"], home)
+    if not _starts_our_server(ours):
+        return []
+    projects = (_read_json(os.path.join(home, ".claude.json")) or {}).get("projects")
+    if not isinstance(projects, dict):
+        return []
+
+    def launch(entry: dict) -> tuple:
+        # everything that decides what gets started: the same command with
+        # another environment (a PYTHONPATH, say) starts other code
+        return entry.get("command"), entry.get("args"), entry.get("env") or {}
+
+    def other(servers) -> bool:
+        entry = servers.get(SERVER_NAME) if isinstance(servers, dict) else None
+        return isinstance(entry, dict) and launch(entry) != launch(ours)
+    found, looked = [], 0
+    for folder, settings in projects.items():
+        if not isinstance(folder, str) or not isinstance(settings, dict) or not os.path.isdir(folder):
+            continue
+        looked += 1                       # folders that still exist, not entries in the file
+        if looked > MAX_SHADOW_FOLDERS:
+            break
+        if other(settings.get("mcpServers")):
+            found.append({"folder": _short(folder, home), "path": folder, "where": "local"})
+        elif other((_read_json(os.path.join(folder, ".mcp.json")) or {}).get("mcpServers")):
+            found.append({"folder": _short(folder, home), "path": folder, "where": "project"})
+    return found
+
+
+def unshadow(path: str, home: Optional[str] = None) -> None:
+    """Remove the per-folder entry that takes our place in ``path``, through
+    Claude Code's own tool. Only a folder ``shadowed`` reports as "local"."""
+    home = home or os.path.expanduser("~")
+    if not any(row["path"] == path and row["where"] == "local" for row in shadowed(home)):
+        raise SetupError("That folder has no setting of its own to remove.")
+    tool = _which("claude")
+    if tool is None:
+        raise SetupError("Claude Code was not found on this Mac.")
+    try:
+        done = _run([tool, "mcp", "remove", "--scope", "local", SERVER_NAME], cwd=path)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SetupError(f"Claude Code's own tool could not be run ({type(exc).__name__}).")
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip().splitlines()[-1:] or [""]
+        raise SetupError(f"Claude Code did not remove the setting. {detail[0][:160]}".strip())
 
 
 def _check_now(agent: Agent, home: str) -> bool:
