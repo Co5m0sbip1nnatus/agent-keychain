@@ -468,3 +468,59 @@ def test_replacing_a_value_in_helper_mode_takes_the_humans_approval(app):
     after = daemon.client().call("get", name="gh")
     assert status == 200 and replacement not in str(answer) and held() == "gh"
     assert after["allowed_domains"] == before["allowed_domains"] and after["version"] > before["version"]
+
+
+def test_rules_in_helper_mode_narrowing_is_immediate_and_widening_is_signed(app):
+    """Removing a domain or lowering a limit needs nobody. Adding a domain, or
+    lifting a limit, is a signed change; cancelled, nothing changes."""
+    daemon, device, enroll, run = app
+    enroll()
+
+    def rules():
+        got = daemon.client().call("get", name="gh")
+        return got["allowed_domains"], got["allowed_methods"], got["rate_limit_per_min"]
+    start = rules()[0]
+
+    async def put(c, body):
+        r = await c.put("/api/keys/gh/rules", headers=AUTH, json=body)
+        return r.status
+
+    async def narrow(c):
+        return [await put(c, {"allowed_methods": ["GET"]}), await put(c, {"rate_limit_per_min": 30})]
+    device.cancel = True                      # a prompt would fail: these must not need one
+    assert run(narrow) == [200, 200] and rules()[1:] == (["GET"], 30)
+
+    async def widen(c):
+        return [await put(c, {"allowed_domains": start + ["extra.example.com"]}),
+                await put(c, {"allowed_methods": ["GET", "POST"]}),
+                await put(c, {"rate_limit_per_min": None})]
+    assert run(widen) == [403, 403, 403] and rules() == (start, ["GET"], 30)
+    assert daemon.client().call("pending_approvals") == []
+    device.cancel = False
+    assert run(widen) == [200, 200, 200]
+    assert rules() == (start + ["extra.example.com"], ["GET", "POST"], None)
+
+
+def test_adding_and_removing_domains_at_once_is_one_approved_change(app):
+    """Declined, the list is exactly as it was: never the old domains and the
+    new ones together. Approved, it is exactly the new list."""
+    daemon, device, enroll, run = app
+    enroll()
+    start = daemon.client().call("get", name="gh")["allowed_domains"]
+    wanted = ["other.example.com"]                      # drops what was there, adds something else
+
+    async def put(c):
+        r = await c.put("/api/keys/gh/rules", headers=AUTH, json={"allowed_domains": wanted})
+        return r.status
+    device.cancel = True
+    assert run(put) == 403 and daemon.client().call("get", name="gh")["allowed_domains"] == start
+    device.cancel = False
+    seen = []
+    real = device.sign
+
+    def sign(statement, summary=""):
+        seen.append(summary)
+        return real(statement, summary)
+    device.sign = sign
+    assert run(put) == 200 and daemon.client().call("get", name="gh")["allowed_domains"] == wanted
+    assert seen == ['set_domains: "gh" may be sent to: other.example.com']      # one prompt, saying where it may go

@@ -49,7 +49,10 @@ ROOT_ONLY_OPS = {"store", "delete", "rotate", "grant", "allow_domain", "issue_su
                  # trusting a custodian, or bringing a split credential back whole, are trust decisions
                  "custody_pair", "unsplit"}
 # Operations whose verdict depends on whether they widen or narrow.
-CONDITIONAL_OPS = {"set_scope", "set_budget", "set_approval_mode", "set_disabled", "set_audit_retention"}
+CONDITIONAL_OPS = {"set_scope", "set_budget", "set_approval_mode", "set_disabled", "set_audit_retention",
+                   "set_domains", "set_rate_limit"}
+MAX_DOMAINS = 20
+MAX_RATE = 100000
 
 
 @dataclass
@@ -108,6 +111,14 @@ def authorize(op: str, args: dict, peer: Peer, entry=None) -> None:
         if args.get("disabled") is not True:
             raise Denied(op, "would switch a disabled credential back on; run it with sudo")
         return
+    if op == "set_domains":
+        if domains_widen(args, entry):
+            raise Denied(op, "would let the credential be sent to more places; run it with sudo")
+        return
+    if op == "set_rate_limit":
+        if rate_widens(args, entry):
+            raise Denied(op, "would raise or remove the rate limit; run it with sudo")
+        return
     if op == "set_audit_retention":
         # keeping records longer only adds; keeping them for less time deletes
         # evidence of what an agent tried, which the agent must not decide
@@ -126,6 +137,74 @@ def _retention_shortens(args: dict) -> bool:
         return True
     current = audit_log.get_retention()
     return current is None or new < current
+
+
+def clean_domains(raw) -> "list | None":
+    """The list as it will be stored (lower case, no duplicates), or None if
+    it is not a short list of host names. ``*`` (any host) is a host name
+    here: it is as wide as a list gets, and is treated as such below."""
+    import re
+    if not isinstance(raw, list) or len(raw) > MAX_DOMAINS:
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            return None
+        d = item.strip().lower().rstrip(".")
+        if d != "*" and not re.fullmatch(r"(?=.{1,253}$)(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", d):
+            return None
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def domains_widen(args: dict, entry) -> bool:
+    """Narrowing = every domain in the new list is one the present list
+    already lets the credential reach (the same domain, or a part of it).
+    An empty list reaches nothing, which is as narrow as it gets."""
+    from agent_keychain.vault.domain_policy import WILDCARD, host_allowed
+    new = clean_domains(args.get("allowed_domains"))
+    if new is None or entry is None:
+        return True
+    current = list(getattr(entry, "allowed_domains", []) or [])
+    for d in new:
+        if d == WILDCARD:
+            if WILDCARD not in current:
+                return True
+        elif not host_allowed(d[2:] if d.startswith("*.") else d, current):
+            return True
+    return False
+
+
+def rate_widens(args: dict, entry) -> bool:
+    """Lowering a limit, or setting one where there was none, narrows."""
+    new = args.get("per_minute")
+    if entry is None or (new is not None and (not isinstance(new, int) or isinstance(new, bool) or new < 0)):
+        return True
+    if getattr(entry, "split_custodian", None):
+        # The custodian of a split credential enforces a limit of its own: the
+        # one written down (0 lets nothing through), else the service's
+        # default, else the custodian's (custody.client.policy_mirror,
+        # custody.custodian). Only a positive number no higher than that limit
+        # is certain to take nothing away; everything else is for a human.
+        try:
+            from agent_keychain.custody.custodian import DEFAULT_RPM
+            from agent_keychain.gateway.profiles import profile_for, limits_for
+            written = getattr(entry, "rate_limit_per_min", None)
+            if written is not None:
+                in_force = int(written)
+            else:
+                profile = profile_for(getattr(entry, "service_type", ""))
+                default = limits_for(profile, entry).rpm_per_credential if profile else None
+                in_force = int(default) if default is not None else int(DEFAULT_RPM)
+        except Exception:
+            return True
+        return not (isinstance(new, int) and 0 < new <= in_force)
+    current = getattr(entry, "rate_limit_per_min", None) or 0
+    new = new or 0
+    if current == 0:
+        return False                       # nothing was limited: any limit, or none still, gives nothing away
+    return new == 0 or new > current
 
 
 _MODE_RANK = {"quiet": 0, "window": 1, "per-request": 2}

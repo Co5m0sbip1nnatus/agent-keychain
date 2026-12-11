@@ -238,16 +238,21 @@ class ControlServer:
         verdict compares before/after state), but the boundary is never held
         while waiting for a human: authorize under the lock, release it while
         the challenge is pending, then re-check and execute under the lock.
+
+        A change that needs nobody is authorized and carried out without
+        letting go of the lock. Two "narrowing" changes judged against the
+        same starting state, then applied one after the other, could
+        otherwise leave more allowed than either was judged to (a domain put
+        back after it was removed, a limit raised after it was lowered).
         """
         mutating = request.op in _MUTATING_OPS
         lock = self._conditional_lock if mutating else _NullLock()
 
         async with lock:
             verdict = await self._authorize(request, peer)
-        if verdict is True:
-            async with lock:
+            if verdict is True:
                 await self._execute(request, writer)
-            return
+                return
         if verdict is None:                       # refused outright
             code, msg, status = request.refusal
             # authz reasons are fixed text; anything else is reduced to its code
@@ -431,7 +436,8 @@ class _NullLock:
 # signed approval could otherwise enroll a user-readable software key that
 # then signs everything forever. Approver changes stay on the root path.
 _CHANGE_OPS = {"store", "delete", "rotate", "grant", "allow_domain", "issue_surrogate", "ack_alerts",
-               "set_scope", "set_budget", "set_approval_mode", "set_disabled", "set_audit_retention"}
+               "set_scope", "set_budget", "set_approval_mode", "set_disabled", "set_audit_retention",
+               "set_domains", "set_rate_limit"}
 MAX_WAITERS_PER_CHALLENGE = 8
 APPROVAL_WAIT_SECONDS = 90
 # Everything that changes vault/registry policy state (reads and http_request

@@ -135,6 +135,21 @@ def change_summary(op: str, args: dict) -> str:
             return "set_audit_retention: never delete audit records"
         return (f"set_audit_retention: keep audit records for {days} days; "
                 f"older records are deleted automatically")
+    text = None
+    if op == "set_rate_limit" and set(args) <= {"name", "per_minute"}:
+        key = json.dumps(str(args.get("name")), ensure_ascii=True)
+        text = (f"set_rate_limit: let {key} make up to {args['per_minute']} requests a minute" if args.get("per_minute")
+                else f"set_rate_limit: remove the rate limit of {key}; it may then make any number of requests")
+    elif op == "set_domains" and set(args) == {"name", "allowed_domains"} and isinstance(args["allowed_domains"], list):
+        key = json.dumps(str(args["name"]), ensure_ascii=True)
+        where = ", ".join(json.dumps(str(d), ensure_ascii=True)[1:-1] for d in args["allowed_domains"]) or "nowhere"
+        text = f"set_domains: {key} may be sent to: {where}"
+    if text is not None:
+        if len(text) > MAX_SUMMARY:
+            raise ApprovalError("too_large_to_display",
+                                f"this change is too large to show completely for approval ({len(text)} chars); "
+                                f"make it in smaller steps")
+        return text
     shown = {k: v for k, v in args.items() if k not in SECRET_ARGS}
     for k in SECRET_ARGS:
         if k in args:

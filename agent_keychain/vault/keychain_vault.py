@@ -469,6 +469,19 @@ class KeychainVault:
         return True
 
     @_locked
+    def set_rate_limit(self, name: str, per_minute: Optional[int]) -> bool:
+        """Set how many requests a minute the credential may make; None or 0
+        removes the limit. Returns False if the credential does not exist."""
+        entry = self._metadata.get(name)
+        if entry is None:
+            return False
+        entry.rate_limit_per_min = int(per_minute) if per_minute else None
+        self._bump(entry)
+        self._save_metadata()
+        log.info("Updated rate limit for '%s': %s", name, entry.rate_limit_per_min or "none")
+        return True
+
+    @_locked
     def set_scope(self, name: str, allowed_methods: Optional[list[str]] = None, allowed_paths: Optional[list[str]] = None) -> bool:
         """Set the request scope (methods/paths) for an existing credential.
 

@@ -825,6 +825,32 @@ class HelperService:
         self._sync_if_split(name)
         return ok
 
+    def set_domains(self, name: str, allowed_domains: list) -> bool:
+        """Replace the list of domains the credential may be sent to (unlike
+        ``allow_domain``, which only adds). Whether this needs a human is
+        decided in authz: a list the present one already covers is narrowing."""
+        from agent_keychain.helper.authz import clean_domains
+        domains = clean_domains(allowed_domains)
+        if domains is None:
+            raise ServiceError("bad_args", "allowed_domains must be a list of host names")
+        with self.vault.locked():
+            self.vault.reload()
+            ok = self.vault.set_allowed_domains(name, domains)
+        self._sync_if_split(name)
+        return ok
+
+    def set_rate_limit(self, name: str, per_minute: Optional[int] = None) -> bool:
+        """Requests a minute the credential may make; none or 0 = no limit."""
+        from agent_keychain.helper.authz import MAX_RATE
+        if per_minute is not None and (not isinstance(per_minute, int) or isinstance(per_minute, bool)
+                                       or not 0 <= per_minute <= MAX_RATE):
+            raise ServiceError("bad_args", f"per_minute must be a whole number up to {MAX_RATE}, or absent")
+        with self.vault.locked():
+            self.vault.reload()
+            ok = self.vault.set_rate_limit(name, per_minute)
+        self._sync_if_split(name)
+        return ok
+
     def issue_surrogate(self, credential: str, service_type: str, source: str) -> dict:
         self.vault.reload()
         entry = self.vault.get(credential)

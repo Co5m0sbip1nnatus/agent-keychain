@@ -663,6 +663,123 @@ async def api_set_disabled(request: web.Request) -> web.Response:
     return web.json_response({"key": key})
 
 
+_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+_PATH_RE = re.compile(r"^/[\x21-\x7e]{0,199}$")          # starts with a slash; printable, no spaces
+
+
+def _rule_change(body: dict):
+    """One rule of a key, as asked for: (helper operation, its arguments,
+    does-it-widen function, local setter), or an error message. Exactly one
+    rule per request, so that one approval is about one change."""
+    from agent_keychain.helper import authz
+    given = [k for k in ("allowed_domains", "allowed_methods", "allowed_paths", "rate_limit_per_min") if k in body]
+    if len(given) != 1:
+        return "Change one rule at a time."
+    field, value = given[0], body[given[0]]
+    if field == "allowed_domains":
+        domains = _parse_domains(value)
+        if domains is None:
+            return "Allowed domains: plain host names only, such as api.github.com."
+        if not domains:
+            # an empty list would block every request, silently; the switch says that out loud
+            return "Keep at least one domain. To stop a key being used, switch it off instead."
+        return ("set_domains", {"allowed_domains": domains}, authz.domains_widen,
+                lambda vault, name: vault.set_allowed_domains(name, domains))
+    if field == "allowed_methods":
+        if not isinstance(value, list) or len(value) > len(_METHODS) or not all(isinstance(m, str) for m in value):
+            return "Methods: a list such as GET, POST."
+        methods = list(dict.fromkeys(m.strip().upper() for m in value if m.strip()))
+        if any(m not in _METHODS for m in methods):
+            return "Methods: " + ", ".join(_METHODS) + "."
+        return ("set_scope", {"allowed_methods": methods}, authz._scope_widens,
+                lambda vault, name: vault.set_scope(name, allowed_methods=methods))
+    if field == "allowed_paths":
+        if not isinstance(value, list) or len(value) > 20 or not all(isinstance(p, str) for p in value):
+            return "Paths: a list such as /repos/*."
+        paths = list(dict.fromkeys(p.strip() for p in value if p.strip()))
+        if any(not _PATH_RE.match(p) for p in paths):
+            return "Paths: each starts with / and has no spaces, such as /repos/*."
+        return ("set_scope", {"allowed_paths": paths}, authz._scope_widens,
+                lambda vault, name: vault.set_scope(name, allowed_paths=paths))
+    if value is not None and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= authz.MAX_RATE):
+        return f"Rate limit: a whole number from 1 to {authz.MAX_RATE}, or none."
+    return ("set_rate_limit", {"per_minute": value}, authz.rate_widens,
+            lambda vault, name: vault.set_rate_limit(name, value))
+
+
+def _change_domains(cfg: UiConfig, helper, name: str, wanted: list, before: dict) -> None:
+    """Bring a key's domain list to ``wanted``, in one change.
+
+    Taking domains away needs nobody. Adding some and keeping the rest is
+    approved as the addition alone, so the human reads only what is new,
+    however long the list already is. Adding and removing at once is approved
+    as the whole new list: one change, so the key is never left reaching both
+    the old places and the new ones."""
+    from types import SimpleNamespace
+    from agent_keychain.helper import approval as A, authz
+    current = list(before.get("allowed_domains") or [])
+    if not authz.domains_widen({"allowed_domains": wanted}, SimpleNamespace(**before)):
+        helper.call("set_domains", name=name, allowed_domains=wanted)
+        return
+    added = [d for d in wanted if d not in current]
+    if all(d in wanted for d in current):          # nothing dropped, whatever order the list was typed in
+        op, args = "allow_domain", {"name": name, "allowed_domains": added}
+    else:
+        op, args = "set_domains", {"name": name, "allowed_domains": wanted}
+    try:
+        A.change_summary(op, args)
+    except A.ApprovalError:
+        raise _UiError(400, "That is too much to show on one approval prompt. Add the new domains first, "
+                            "a few at a time, then remove the others.")
+    _approved_change(cfg, op, args, before)
+
+
+async def api_set_rule(request: web.Request) -> web.Response:
+    """Change where, how or how often a key may be used. A change that only
+    takes away (a domain removed, a method dropped, a lower limit) applies at
+    once. One that allows more is approved by the human, with the helper."""
+    from types import SimpleNamespace
+    cfg: UiConfig = request.app[CFG]
+    name = request.match_info["name"]
+    change = _rule_change(await _json_body(request))
+    if isinstance(change, str):
+        return _err(400, change)
+    op, args, widens, local = change
+
+    def work():
+        vault = _vault(request)
+        if cfg.helper_factory is not None:
+            helper = cfg.helper_factory()
+            before = helper.call("get", name=name)
+            if not isinstance(before, dict):
+                return None
+            full = {"name": name, **args}
+            if op == "set_domains":
+                _change_domains(cfg, helper, name, args["allowed_domains"], before)
+            elif widens(full, SimpleNamespace(**before)):
+                _approved_change(cfg, op, full, before)
+            else:
+                helper.call(op, **full)
+            vault.reload()
+        elif not local(vault, name):
+            return None
+        entry = vault.get(name)
+        return _public_key(entry, _usage(_all_events(cfg), time.time())) if entry is not None else None
+    try:
+        key = await asyncio.to_thread(work)
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        if getattr(exc, "code", "") == "unknown_op":
+            return _err(409, "The installed helper is older than this app. Reinstall the helper to change this.")
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+    if key is None:
+        return _err(404, "no such key")
+    return web.json_response({"key": key})
+
+
 async def api_replace_secret(request: web.Request) -> web.Response:
     """Put a new value into an existing key. Its name, the domains it may be
     sent to, its other rules and its history stay as they are. This is what
@@ -1203,6 +1320,7 @@ def create_app(cfg: UiConfig) -> web.Application:
     app.router.add_put("/api/keys/{name}/disabled", api_set_disabled)
     app.router.add_put("/api/keys/{name}/approval", api_set_approval)
     app.router.add_put("/api/keys/{name}/secret", api_replace_secret)
+    app.router.add_put("/api/keys/{name}/rules", api_set_rule)
     app.router.add_post("/api/touch-id/enable", api_touch_id_enable)
     app.router.add_post("/api/approvals/{id}/{decision:approve|deny}", api_decide)
     app.router.add_delete("/api/keys/{name}", api_delete_key)

@@ -182,6 +182,60 @@
           done(); fail(err); refresh();
         });
   }
+  // Where, how and how often a key may be used: one rule edited at a time.
+  // Taking away applies at once; allowing more is approved by the human.
+  var RULES = {
+    allowed_domains: { hint: 'Host names, separated by commas. A domain also covers its subdomains. Adding one needs your approval; removing one applies at once.',
+      text: function (k) { return k.allowed_domains.join(', '); }, placeholder: 'api.github.com, uploads.github.com',
+      parse: function (v) { return splitList(v).map(function (x) { return x.toLowerCase(); }); } },
+    allowed_methods: { hint: 'Such as GET, POST. Leave empty for any method. Allowing more needs your approval.',
+      text: function (k) { return k.allowed_methods.join(', '); }, placeholder: 'GET, POST',
+      parse: function (v) { return splitList(v).map(function (x) { return x.toUpperCase(); }); } },
+    allowed_paths: { hint: 'Such as /repos/*. Leave empty for any path. Allowing more needs your approval.',
+      text: function (k) { return k.allowed_paths.join(', '); }, placeholder: '/repos/*',
+      parse: function (v) { return splitList(v); } },
+    rate_limit_per_min: { hint: 'Requests a minute. Leave empty for no limit. Raising or removing a limit needs your approval.',
+      text: function (k) { return k.rate_limit_per_min ? String(k.rate_limit_per_min) : ''; }, placeholder: '60',
+      parse: function (v) { v = v.trim(); return v === '' ? null : /^[0-9]+$/.test(v) ? parseInt(v, 10) : NaN; } }
+  };
+  function splitList(v) { return v.split(',').map(function (x) { return x.trim(); }).filter(Boolean); }
+  function rule(k, ro, field, label, shown, mono) {
+    var editing = state.editing && state.editing.key === k.name && state.editing.field === field, spec = RULES[field];
+    if (!editing) {
+      return h('div', { class: 'kv' }, h('span', { text: label }),
+        h('span', { class: 'kv-edit' }, h('span', { class: (mono ? 'mono ' : '') + 'wrap', text: shown }),
+          ro ? null : h('button', { class: 'link', type: 'button', disabled: state.busy, text: 'Edit',
+            'aria-label': 'Edit ' + label.toLowerCase() + ' of ' + k.name,
+            onclick: function () { state.editing = { key: k.name, field: field, error: '' }; render(); } })));
+    }
+    var input = h('input', { class: 'field' + (field === 'rate_limit_per_min' ? '' : ' mono'), type: 'text', value: spec.text(k),
+      placeholder: spec.placeholder, spellcheck: 'false', 'aria-label': label + ' of ' + k.name, disabled: state.busy,
+      onkeydown: function (ev) { if (ev.key === 'Enter') { save(); } if (ev.key === 'Escape') { state.editing = null; render(); } } });
+    function save() {
+      var value = spec.parse(input.value), body = {};
+      if (value !== null && typeof value === 'number' && isNaN(value)) { state.editing.error = 'Enter a whole number, or leave it empty.'; render(); return; }
+      body[field] = value;
+      state.busy = true;
+      state.waiting = approving() ? 'If this allows more than before, confirm with Touch ID or your Mac password.' : '';
+      render();
+      api('PUT', '/api/keys/' + encodeURIComponent(k.name) + '/rules', body).then(function (d) {
+        if (stillApplying(d)) { state.editing = null; return; }
+        done(); state.editing = null;
+        toast(k.name + ': ' + label.toLowerCase() + ' changed');
+        return refresh();
+      }, function (err) {
+        if (needsSetup(err, save)) { return; }
+        done(); state.editing.error = err.message; render();
+      });
+    }
+    return h('div', { class: 'rule-edit' },
+      h('span', { class: 'label', text: label }), input,
+      h('p', { class: 'note', text: spec.hint }),
+      state.editing.error ? h('p', { class: 'error', text: state.editing.error }) : null,
+      h('div', { class: 'row-btns' },
+        h('button', { class: 'btn primary', type: 'button', disabled: state.busy, text: 'Save', onclick: save }),
+        h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Cancel', onclick: function () { state.editing = null; render(); } })));
+  }
   // A new value for an existing key: what the human does after replacing the
   // key at its provider. Name, rules and history stay.
   function replaceSecret(k, ro) {
@@ -414,10 +468,10 @@
         h('span', { class: 'label', text: 'Access' }),
         kv('Secret', 'Stored, never shown'),
         replaceSecret(k, ro),
-        kv('Domains', domainsText(k), true),
-        kv('Methods', list(k.allowed_methods, 'Any')),
-        kv('Paths', list(k.allowed_paths, 'Any'), k.allowed_paths.length > 0),
-        kv('Rate limit', k.rate_limit_per_min ? k.rate_limit_per_min + ' per minute' : 'Unlimited'),
+        rule(k, ro, 'allowed_domains', 'Domains', domainsText(k), true),
+        rule(k, ro, 'allowed_methods', 'Methods', list(k.allowed_methods, 'Any')),
+        rule(k, ro, 'allowed_paths', 'Paths', list(k.allowed_paths, 'Any'), k.allowed_paths.length > 0),
+        rule(k, ro, 'rate_limit_per_min', 'Rate limit', k.rate_limit_per_min ? k.rate_limit_per_min + ' per minute' : 'Unlimited'),
         kv('Approval', MODE_TEXT[k.approval_mode] || 'Not required'),
         kv('Last used', ago(k.last_used))),
       h('div', { class: 'group' },
@@ -510,8 +564,9 @@
         h('option', { value: 'aws' }), h('option', { value: 'stripe' })),
       h('label', {}, 'Secret', h('input', { class: 'field', name: 'secret', type: 'password', required: true,
         placeholder: 'Paste once', autocomplete: 'new-password' })),
-      h('label', {}, 'Allowed domain', h('input', { class: 'field mono', name: 'domains', type: 'text',
+      h('label', {}, 'Allowed domains', h('input', { class: 'field mono', name: 'domains', type: 'text',
         placeholder: 'Filled in for known services', spellcheck: 'false' })),
+      h('p', { class: 'note', text: 'Separate several domains with commas.' }),
       h('p', { class: 'note', text: 'The secret goes straight to the vault and is never shown again. A key can only be sent to its allowed domains.' }),
       h('p', { class: 'note', id: 'add-wait', hidden: true, text: 'Confirm with Touch ID or your Mac password to add this key. The first time, macOS asks for your administrator password.' }),
       h('p', { class: 'error', id: 'add-error', hidden: !state.addError, text: state.addError }),
