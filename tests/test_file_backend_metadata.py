@@ -73,7 +73,7 @@ def test_empty_existing_store_is_corrupt(tmp_path):
 def test_concurrent_writers_do_not_lose_updates(tmp_path):
     import threading
     store = tmp_path / "store.json"
-    b = FileBackend(str(store))
+    FileBackend(str(store))
 
     def writer(i):
         FileBackend(str(store)).set(f"k{i}", str(i))

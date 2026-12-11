@@ -41,8 +41,6 @@ TOKEN_HEADER = "X-AK-Token"
 DEFAULT_PORT = 7421
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 WEEK_SECONDS = 7 * 24 * 3600
-MAX_EVENTS = 1000
-MAX_REPORTED_EVENTS = 50          # client-reported observations shown next to decided events
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -151,7 +149,7 @@ def _local_events() -> list:
     path = audit_log.audit_path()
     try:
         st = os.stat(path)
-        key = (path, st.st_size, st.st_mtime_ns)
+        key = (path, st.st_ino, st.st_size, st.st_mtime_ns)      # the inode too: pruning replaces the file
     except OSError:
         return []
     if _events_cache["key"] != key:
@@ -162,33 +160,6 @@ def _local_events() -> list:
 
 def _all_events(cfg) -> list:
     return cfg.events_reader() if cfg.events_reader is not None else _local_events()
-
-
-def _caller(event: dict) -> str:
-    """Who an event is attributed to, as one short label: the self-reported
-    actor if there is one, else the process chain the helper observed
-    ("python3.12 < zsh < claude"), plus who reported it when it was not
-    decided by the vault itself. None of this is authenticated."""
-    parts = []
-    if event.get("actor"):
-        parts.append(str(event["actor"])[:80])
-    else:
-        peer = event.get("peer") if isinstance(event.get("peer"), dict) else {}
-        chain = peer.get("chain") if isinstance(peer.get("chain"), list) else []
-        names = [audit_log.process_label(x) for x in chain[:3] if x]
-        if names:
-            parts.append(" < ".join(names))
-    if event.get("observer"):
-        parts.append(f"reported by {str(event['observer'])[:20]}")
-    return "; ".join(parts)
-
-
-def _public_event(event: dict) -> dict:
-    """Only the fields the UI shows; anything else in a log line stays there."""
-    out = {k: event.get(k, "") for k in ("ts", "credential", "host", "method", "decision", "reason")}
-    out["actor"] = _caller(event)
-    out["status"] = event.get("status")
-    return out
 
 
 def _usage(events: list, now: float) -> dict:
@@ -642,7 +613,6 @@ async def api_add_key(request: web.Request) -> web.Response:
     if not domains:
         return _err(400, f"No default domain is known for '{service_type}'. Enter the domain this key may be sent to.")
 
-    cfg: UiConfig = request.app[CFG]
     try:
         created = await asyncio.to_thread(_store_new_key, request, name, secret, service_type, domains)
     except _StillApplying:
@@ -716,33 +686,108 @@ async def api_delete_key(request: web.Request) -> web.Response:
     return web.json_response({"deleted": name})
 
 
-async def api_events(request: web.Request) -> web.Response:
-    credential = request.query.get("credential") or None
-    blocked_only = request.query.get("blocked") == "1"
+def _retention(cfg: UiConfig, preview_days=None) -> dict:
+    """How long audit records are kept. ``protected`` says whether shortening
+    it takes a human's approval (helper mode) or whether anything running in
+    this account could do the same (no helper)."""
+    if cfg.helper_factory is None:
+        return {**audit_log.retention_info(preview_days), "protected": False}
+    outdated = {"days": None, "oldest": None, "supported": False, "protected": True, "outdated": True}
+    if _old_helper["yes"]:
+        return outdated
+    args = {} if preview_days is None else {"preview_days": preview_days}
     try:
-        limit = max(1, min(MAX_EVENTS, int(request.query.get("limit", "200"))))
-    except ValueError:
-        return _err(400, "limit must be a number")
+        info = cfg.helper_factory().call("audit_retention", **args)
+    except Exception as exc:
+        if getattr(exc, "code", "") == "unknown_op":
+            # A helper installed before this setting existed: it never deletes.
+            # Remembered until the app restarts, so the page's polling does not
+            # keep asking it for something it will refuse (and log) each time.
+            _old_helper["yes"] = True
+            return outdated
+        raise
+    return {**info, "protected": True}
+
+
+_old_helper = {"yes": False}
+
+
+def _days_param(raw):
+    """A request's ``days``: None (keep everything) or a whole number in bounds."""
+    if raw is None:
+        return None
+    if not audit_log.valid_retention(raw):
+        raise _UiError(400, f"Choose {audit_log.MIN_RETENTION_DAYS} to {audit_log.MAX_RETENTION_DAYS} days, "
+                            "or never delete.")
+    return raw
+
+
+async def api_retention(request: web.Request) -> web.Response:
+    cfg: UiConfig = request.app[CFG]
+    raw = request.query.get("preview")
+    try:
+        preview = _days_param(int(raw)) if raw not in (None, "") else None
+    except (ValueError, _UiError):
+        return _err(400, "preview must be a number of days")
+    try:
+        return web.json_response(await asyncio.to_thread(_retention, cfg, preview))
+    except Exception as exc:
+        return _err(502, f"The helper did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+
+
+async def api_set_retention(request: web.Request) -> web.Response:
+    """Choose how long audit records are kept. Keeping them longer is
+    immediate. Keeping them for less time deletes records, so in helper mode
+    it is approved by the human like any change that gives something away."""
+    cfg: UiConfig = request.app[CFG]
+    body = await _json_body(request)
+    try:
+        days = _days_param(body.get("days"))
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
 
     def work():
-        scoped = [e for e in _all_events(request.app[CFG])
-                  if credential is None or e.get("credential") == credential]
-        now = time.time()
-        week = [e for e in scoped if audit_log.is_use(e) and (_event_ts(e) or 0) >= now - WEEK_SECONDS]
-        summary = {
-            "week": len(week),
-            "blocked": sum(1 for e in week if e.get("decision") == audit_log.BLOCKED),
-            "hosts": len({e.get("host", "") for e in week if e.get("host")}),
-            "callers": len({_caller(e) for e in week if _caller(e)}),
-        }
-        shown = [e for e in scoped if not blocked_only or e.get("decision") == audit_log.BLOCKED]
-        # client-reported observations get their own, smaller share of the
-        # list so that a burst of them cannot push decided events out of it
-        decided = [e for e in shown if not e.get("reported")][-limit:]
-        reports = [e for e in shown if e.get("reported")][-MAX_REPORTED_EVENTS:]
-        merged = sorted(decided + reports, key=lambda e: _event_ts(e) or 0)
-        return {"summary": summary, "events": [_public_event(e) for e in reversed(merged)]}
-    return web.json_response(await asyncio.to_thread(work))
+        if cfg.helper_factory is None:
+            if days is not None and not audit_log.retention_supported():
+                raise _UiError(400, "Automatic removal is not available on this system.")
+            try:
+                audit_log.apply_retention(days)
+            except OSError:
+                raise _UiError(500, "Couldn’t save the setting. Nothing was changed on purpose; check it again.")
+            return _retention(cfg)
+        current = _retention(cfg)
+        if current.get("outdated"):
+            raise _UiError(409, "The installed helper is older than this app. Reinstall the helper to use this setting.")
+        before = current.get("days")
+        if days is not None and (before is None or days < before):
+            _approved_change(cfg, "set_audit_retention", {"days": days}, {"audit_retention_days": before})
+        else:
+            cfg.helper_factory().call("set_audit_retention", days=days)
+        return _retention(cfg)
+    try:
+        return web.json_response(await asyncio.to_thread(work))
+    except _StillApplying:
+        return _still_applying()
+    except _UiError as exc:
+        return _err(exc.status, exc.message)
+    except Exception as exc:
+        return _err(502, f"The helper refused or did not answer ({getattr(exc, 'code', type(exc).__name__)}).")
+
+
+async def _local_pruning(app: web.Application):
+    """Without a helper the log is this account's own file and nothing else
+    tends it: remove records past the retention when the app starts, then
+    daily while it runs."""
+    async def loop():
+        while True:
+            try:
+                await asyncio.to_thread(audit_log.prune)
+            except Exception:
+                pass
+            await asyncio.sleep(24 * 3600)
+    task = asyncio.get_running_loop().create_task(loop())
+    yield
+    task.cancel()
 
 
 async def api_monitor(request: web.Request) -> web.Response:
@@ -810,8 +855,20 @@ def _setup_view(cfg: UiConfig) -> dict:
     for row in (cfg.list_sessions or setup.sessions)(connections, cfg.setup_home):
         if not row["connected"] and row["started"] and row["started"] < settled:
             old.setdefault(row["agent"], []).append({"folder": row["folder"], "started": row["started"]})
+    # A connection is known from a record in the audit log. Once records are
+    # removed after some days, an agent set up longer ago than that has no
+    # such record left: that is "not seen lately", not "set-up unfinished".
+    days = None
+    if answering:
+        try:
+            days = _retention(cfg).get("days")
+        except Exception:
+            days = None
+    horizon = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400)) if days else ""
     for a in agents:
         a["old_sessions"] = old.get(a["id"], []) if a["connected"] else []
+        mark = since.get(a["id"], "")
+        a["unseen"] = bool(horizon and a.get("configured") and not a["connected"] and mark and mark < horizon)
     return {"needed": not done, "helper": {"answering": answering}, "approval": _touch_id(cfg),
             "agents": agents, "connected": any(a["connected"] for a in agents)}
 
@@ -894,7 +951,6 @@ async def api_setup_import(request: web.Request) -> web.Response:
     """Store one found key under the name, service and domains the human
     settled on. In helper mode this is a change like any other: approved by
     the human, signed, carried out by the helper."""
-    cfg: UiConfig = request.app[CFG]
     finding = request.app[FINDINGS].get(request.match_info["id"])
     if finding is None:
         return _err(404, "That search result is gone. Search again.")
@@ -954,10 +1010,13 @@ def create_app(cfg: UiConfig) -> web.Application:
     app.router.add_post("/api/touch-id/enable", api_touch_id_enable)
     app.router.add_post("/api/approvals/{id}/{decision:approve|deny}", api_decide)
     app.router.add_delete("/api/keys/{name}", api_delete_key)
-    app.router.add_get("/api/events", api_events)
     app[FINDINGS] = {}
     app.router.add_get("/api/setup", api_setup)
     app.router.add_get("/api/monitor", api_monitor)
+    app.router.add_get("/api/retention", api_retention)
+    app.router.add_put("/api/retention", api_set_retention)
+    if cfg.helper_factory is None:
+        app.cleanup_ctx.append(_local_pruning)        # with a helper, the helper does this for its own log
     app.router.add_post("/api/setup/connect", api_setup_connect)
     app.router.add_post("/api/setup/disconnect", api_setup_disconnect)
     app.router.add_post("/api/setup/scan", api_setup_scan)

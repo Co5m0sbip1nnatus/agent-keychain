@@ -118,22 +118,21 @@ def test_read_only_mode_refuses_changes(env):
     assert KeychainVault().get("gh").disabled is False
 
 
-def test_events_newest_first_filtered_and_summarised(env):
+def test_events_newest_first_filtered_and_counted_per_key(env):
     audit_log.record("gh", "api.github.com", "GET", audit_log.ALLOWED, "ok", status=200, success=True)
     audit_log.record("gh", "evil.example.com", "POST", audit_log.BLOCKED, "host not in allowed domains")
     audit_log.record("oa", "api.openai.com", "POST", audit_log.ALLOWED, "ok", status=200, success=True)
     KeychainVault().store("gh", SECRET, "github", allowed_domains=["github.com"])
 
     async def scenario(c):
-        everything = await (await c.get("/api/events", headers=AUTH)).json()
-        blocked = await (await c.get("/api/events?credential=gh&blocked=1", headers=AUTH)).json()
+        everything = await (await c.get("/api/monitor", headers=AUTH)).json()
+        blocked = await (await c.get("/api/monitor?key=gh&result=blocked", headers=AUTH)).json()
         keys = (await (await c.get("/api/keys", headers=AUTH)).json())["keys"]
         return everything, blocked, keys
     everything, blocked, keys = run(scenario)
-    assert [e["credential"] for e in everything["events"]] == ["oa", "gh", "gh"]
-    assert everything["summary"] == {"week": 3, "blocked": 1, "hosts": 3, "callers": 0}
-    assert [e["host"] for e in blocked["events"]] == ["evil.example.com"]
-    assert blocked["summary"]["week"] == 2
+    assert sorted(e["key"] for e in everything["rows"]) == ["gh", "gh", "oa"]
+    assert [e["ts"] for e in everything["rows"]] == sorted((e["ts"] for e in everything["rows"]), reverse=True)
+    assert [e["host"] for e in blocked["rows"]] == ["evil.example.com"]
     assert (keys[0]["week"], keys[0]["blocked"]) == (2, 1) and keys[0]["last_used"] is not None
 
 
@@ -205,10 +204,10 @@ def test_events_come_from_the_configured_reader(env):
         await client.start_server()
         cfg.allowed_hosts.add(f"{client.host}:{client.port}")
         try:
-            return await (await client.get("/api/events", headers=AUTH)).json()
+            return await (await client.get("/api/monitor?range=all", headers=AUTH)).json()
         finally:
             await client.close()
-    assert [e["credential"] for e in asyncio.run(main())["events"]] == ["gh"]
+    assert [e["key"] for e in asyncio.run(main())["rows"]] == ["gh"]
 
 
 def test_background_server_binds_a_real_port_and_stops(env):

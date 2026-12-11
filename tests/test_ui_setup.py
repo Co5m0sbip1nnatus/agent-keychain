@@ -49,7 +49,6 @@ def test_an_announcement_is_recorded_with_the_peer_the_daemon_observed(daemon):
 
 
 def test_announcements_are_rate_limited(daemon, monkeypatch):
-    from agent_keychain.helper import service as helper_service
     daemon.service._announce_throttle = audit_log.Throttle(3)
     user = daemon.client()
     answers = [user.call("announce", client="mcp") for _ in range(6)]

@@ -1,6 +1,5 @@
 """Tests for pluggable secret backends and the file backend (headless/CI)."""
 import os
-import pytest
 from agent_keychain.vault.backends import FileBackend, KeyringBackend, get_backend
 from agent_keychain.vault.keychain_vault import KeychainVault
 

@@ -3,7 +3,6 @@
 Each test simulates a prompt-injection / exfiltration attack against the proxy
 and asserts that the request is refused *before* the credential leaves the
 machine (or, for the response direction, that a leaked secret is redacted).
-These are the scenarios the benchmark in poc/benchmark_attacks.py quantifies.
 
 Verdicts are two-factor: the error string alone is a weak proxy (any failure
 starts with "Error"), so every test also asserts the structured audit reason

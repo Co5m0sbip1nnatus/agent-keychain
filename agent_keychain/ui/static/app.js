@@ -21,7 +21,7 @@
     tab: 'keys', info: null, keys: [], sel: null, panel: 'detail', confirm: null,
     events: [], summary: { week: 0, blocked: 0, hosts: 0, callers: 0 },
     addError: '', busy: false, fatal: '',
-    mon: { range: '7d', key: '', session: '', result: '', q: '', from: null, to: null, limit: 200, view: 'req', sel: null,
+    mon: { ret: { open: false, info: null, pick: undefined, preview: null }, range: '7d', key: '', session: '', result: '', q: '', from: null, to: null, limit: 200, view: 'req', sel: null,
       tech: false, filters: false, searching: false, cues: false, showControl: false, confirm: null, open: {}, openDays: {}, data: null, stale: '' },
     waiting: '',  // what a Touch ID prompt is currently being answered for
     setup: null,  // first-run set-up as the server sees it
@@ -518,7 +518,78 @@
     if (m.from != null) { q.push('from=' + m.from, 'to=' + m.to); }
     return '?' + q.join('&');
   }
+  // How long audit records are kept. Shown in Monitoring; shortening it deletes
+  // records, so it is confirmed here and (with the helper) approved by the human.
+  var KEEP = [[null, 'Never delete'], [30, '30 days'], [90, '90 days'], [180, '180 days'], [365, '1 year']];
+  function keepText(days) {
+    var i;
+    for (i = 0; i < KEEP.length; i++) { if (KEEP[i][0] === days) { return KEEP[i][1]; } }
+    return days + ' days';
+  }
+  function loadRetention() {
+    return api('GET', '/api/retention').then(function (d) { state.mon.ret.info = d; }, function () { /* the page works without it */ });
+  }
+  function pickRetention(days) {
+    var r = state.mon.ret, cur = r.info ? r.info.days : null;
+    r.pick = days; r.preview = null;
+    if (days === cur) { r.pick = undefined; render(); return; }
+    if (days === null || (cur !== null && days > cur)) { saveRetention(days); return; }     // keeps more: nothing is lost
+    render();
+    api('GET', '/api/retention?preview=' + days).then(function (d) {
+      if (r.pick === days) { r.preview = d.would_remove || 0; render(); }
+    }, function () { /* the confirmation still names the date */ });
+  }
+  function saveRetention(days) {
+    var r = state.mon.ret, cur = r.info ? r.info.days : null;
+    var shorter = days !== null && (cur === null || days < cur);
+    if (shorter && r.info && r.info.protected) { ask('delete audit records older than ' + keepText(days)); }
+    else { state.busy = true; render(); }
+    api('PUT', '/api/retention', { days: days }).then(function (d) {
+      if (stillApplying(d)) { return; }
+      done(); r.info = d; r.pick = undefined; r.preview = null;
+      toast(days === null ? 'Audit records are never deleted' : 'Audit records are kept for ' + keepText(days));
+      return loadEvents().then(render, fail);
+    }, function (err) {
+      if (needsSetup(err, function () { saveRetention(days); })) { return; }
+      done(); r.pick = undefined; r.preview = null; fail(err); render();
+    });
+  }
+  function monRetention() {
+    var r = state.mon.ret, info = r.info || {}, cur = info.days == null ? null : info.days;
+    var picking = r.pick !== undefined && r.pick !== cur, body = [];
+    var options = KEEP.slice();
+    if (cur !== null && !KEEP.some(function (o) { return o[0] === cur; })) { options.push([cur, cur + ' days']); }
+    var sel = h('select', { class: 'field', 'aria-label': 'Keep audit records for', disabled: state.busy || !info.supported,
+      onchange: function () { pickRetention(sel.value === '' ? null : parseInt(sel.value, 10)); } },
+      options.map(function (o) { return h('option', { value: o[0] === null ? '' : String(o[0]), text: o[1] }); }));
+    sel.value = (picking ? r.pick : cur) === null ? '' : String(picking ? r.pick : cur);
+    body.push(h('label', {}, h('span', { text: 'Keep audit records for' }), sel));
+    if (info.outdated) {
+      body.push(h('span', { class: 'note', text: 'The installed helper is older than this app. Reinstall the helper to use this setting. Until then nothing is deleted.' }));
+    } else if (!info.supported) {
+      body.push(h('span', { class: 'note', text: 'Automatic removal is not available on this system. Nothing is deleted.' }));
+    } else if (picking) {
+      var cutoff = new Date(Date.now() - r.pick * 86400000).toISOString();
+      body.push(h('span', { class: 'note warn', text: 'Records from before ' + dayLabel(cutoff) + ' will be deleted' +
+        (r.preview != null ? ' (' + plural(r.preview, 'record') + ' now)' : '') + ', and older ones every day after. This can’t be undone.' }));
+      body.push(h('div', { class: 'row-btns' },
+        h('button', { class: 'btn danger', type: 'button', disabled: state.busy, text: 'Keep ' + keepText(r.pick) + ' and delete older',
+          onclick: function () { saveRetention(r.pick); } }),
+        h('button', { class: 'btn', type: 'button', disabled: state.busy, text: 'Cancel',
+          onclick: function () { r.pick = undefined; r.preview = null; render(); } })));
+      if (info.protected) { body.push(h('span', { class: 'note', text: 'You confirm this with Touch ID or your Mac password.' })); }
+    } else {
+      body.push(h('span', { class: 'note', text: cur === null ? 'Nothing is deleted.' : 'Older records are removed once a day.' }));
+    }
+    if (info.oldest) { body.push(h('span', { class: 'note', text: 'The oldest record is from ' + dayLabel(info.oldest) + '.' })); }
+    if (info.supported && !info.protected) {
+      body.push(h('span', { class: 'note', text: 'Without the helper, anything running in your account can change this setting or the records themselves.' }));
+    }
+    return h('div', { class: 'pop right', role: 'dialog', 'aria-label': 'Audit history' }, body);
+  }
+
   function loadEvents() {
+    if (!state.mon.ret.info) { loadRetention().then(render); }
     return api('GET', '/api/monitor' + monQuery()).then(function (d) { state.mon.data = d; state.mon.stale = ''; }, function (err) {
       if (!state.mon.data) { throw err; }
       state.mon.stale = 'Couldn’t update activity. Showing what was loaded before.';   // never turn a failed load into zeros
@@ -661,6 +732,10 @@
         d.more ? h('button', { class: 'link strong', type: 'button', text: 'Load older',
           onclick: function () { state.mon.limit += 200; loadEvents().then(render, fail); } }) : null));
     }
+    var kept = state.mon.ret.info;
+    if (kept && kept.days != null) {
+      out.push(h('div', { class: 'quiet' }, h('span', { text: 'Records older than ' + keepText(kept.days) + ' are removed automatically.' })));
+    }
     if (d.partial) {
       out.push(h('div', { class: 'quiet' }, h('span', { text: 'Only the newest records of the log are loaded here; older ones are not included in these counts.' })));
     }
@@ -719,9 +794,14 @@
       }) : null,
       h('div', { class: 'tools' }, range,
         h('button', { class: 'btn', type: 'button', 'aria-expanded': m.filters ? 'true' : 'false', text: 'Filters' + (n ? ' · ' + n : ''),
-          onclick: function () { m.filters = !m.filters; render(); } }),
+          onclick: function () { m.filters = !m.filters; m.ret.open = false; render(); } }),
         search,
-        m.filters ? monFilters() : null),
+        h('span', { class: 'grow' }),
+        h('button', { class: 'btn', type: 'button', 'aria-expanded': m.ret.open ? 'true' : 'false',
+          text: 'History: ' + (m.ret.info && m.ret.info.days != null ? keepText(m.ret.info.days) : 'never deleted'),
+          onclick: function () { m.ret.open = !m.ret.open; m.ret.pick = undefined; m.filters = false; if (m.ret.open) { loadRetention().then(render); } render(); } }),
+        m.filters ? monFilters() : null,
+        m.ret.open ? monRetention() : null),
       monStrip());
   }
 
@@ -942,13 +1022,13 @@
       var n = (a.old_sessions || []).length;
       old += n;
       if (n) { names.push(a.label); }
-      if (a.installed && a.configured && !a.connected) { waiting += 1; }
+      if (a.installed && a.configured && !a.connected && !a.unseen) { waiting += 1; }
     });
     return { old: old, waiting: waiting, label: names.length === 1 ? names[0] + ' ' : '' };
   }
   function agentRow(a) {
     var w = state.wiz, working = w.busy && w.chosen === a.id;
-    var waiting = a.installed && a.configured && !a.connected && !working;
+    var waiting = a.installed && a.configured && !a.connected && !a.unseen && !working;
     function head(status, cls, sub, right) {
       return h('div', { class: 'wiz-row' },
         h('div', { class: 'wiz-row-text' }, h('strong', { text: a.label }),
@@ -962,6 +1042,13 @@
     }
     if (working) {
       return h('div', { class: 'wiz-agent open' }, head('Setting up ' + a.label + '…', 'muted', '', spinner()));
+    }
+    if (a.unseen && !working) {
+      // set up longer ago than audit records are kept: no connection record is left to show
+      return h('div', { class: 'wiz-agent' },
+        head(a.label + ' is set up.', 'muted', 'No session seen in the kept history. It is checked again when a new session starts.', null),
+        inSetup() ? null : h('button', { class: 'link', type: 'button', disabled: w.busy, text: 'Remove from ' + a.label,
+          onclick: function () { wizDisconnect(a); } }));
     }
     if (a.connected) {
       return h('div', { class: 'wiz-agent' },

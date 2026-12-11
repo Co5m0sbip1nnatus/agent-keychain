@@ -1,5 +1,4 @@
 """Tests for Credential Guard redaction and scanning."""
-import pytest
 from agent_keychain.guard.credential_guard import redact, scan
 
 

@@ -16,8 +16,6 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from typing import Optional
 
-PRICE_TABLE_VERSION = "2026-10-24"
-
 MiB = 1024 * 1024
 
 
@@ -157,16 +155,3 @@ def limits_for(profile: ServiceProfile, entry=None) -> Limits:
 
 def profile_for(service_type: str) -> Optional[ServiceProfile]:
     return PROFILES.get((service_type or "").lower())
-
-
-def gateway_supported(service_type: str) -> bool:
-    return profile_for(service_type) is not None
-
-
-def profile_for_env_var(name: str) -> Optional[ServiceProfile]:
-    """Map an environment-variable name (e.g. OPENAI_API_KEY) to its profile."""
-    upper = (name or "").upper()
-    for profile in PROFILES.values():
-        if upper in profile.key_env_vars:
-            return profile
-    return None

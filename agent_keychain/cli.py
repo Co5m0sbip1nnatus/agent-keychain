@@ -7,7 +7,6 @@ import getpass
 import json
 import os
 import re
-import shutil
 import sys
 
 CLAUDE_DIR = os.path.expanduser("~/.claude")
@@ -16,7 +15,6 @@ HOOK_INSTALL_DIR = os.path.join(CLAUDE_DIR, "hooks")
 HOOK_SCRIPT_NAME = "credential-guard"          # launcher installed into ~/.claude/hooks
 LEGACY_HOOK_SCRIPT_NAME = "credential-guard.sh"  # pre-2.0 bash hook, removed on install/uninstall
 HOOK_MODULE = "agent_keychain.hooks.credential_guard"
-HOOK_SOURCE = os.path.join(os.path.dirname(__file__), "hooks", "credential_guard.py")
 
 # The launcher pins the interpreter that has agent_keychain installed, so the
 # hook works whatever shell/PATH Claude Code runs hooks with. `-I` (isolated
@@ -181,7 +179,6 @@ def cmd_doctor(args):
     warn / fail; any fail exits non-zero.
     """
     import time
-    from agent_keychain.vault.keychain_vault import KeychainVault
     from agent_keychain.vault import rotation
     from agent_keychain.audit import audit_log
     from agent_keychain import sandbox
@@ -313,7 +310,6 @@ def cmd_doctor(args):
     # 7. Gateway: if any tool has been handed a surrogate, the listener must be
     # reachable and the surrogates should have been seen in use.
     try:
-        from agent_keychain.gateway.registry import Registry
         from agent_keychain.gateway import service as gw_service
         bindings = _registry().list_bindings()
     except Exception as exc:
@@ -420,7 +416,6 @@ def _resolve_store_domains(args):
 
 def cmd_store(args):
     """Store a credential in the OS keychain."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     domains = _resolve_store_domains(args)
     vault = _vault()
     secret = getpass.getpass("Secret: ")
@@ -436,7 +431,6 @@ def cmd_store(args):
 
 def cmd_scope(args):
     """Set the request scope (methods/paths) for an existing credential."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     vault = _vault()
     entry = vault.get(args.name)
     if entry is None:
@@ -455,7 +449,6 @@ def cmd_scope(args):
 
 def cmd_grant(args):
     """Open a time-limited approval window for a credential."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     from agent_keychain.vault.approval import parse_duration
     try:
         seconds = parse_duration(args.duration)
@@ -471,7 +464,6 @@ def cmd_grant(args):
 
 def cmd_revoke(args):
     """Immediately close a credential's approval window."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     vault = _vault()
     if not vault.revoke(args.name):
         print(f"Credential '{args.name}' not found.", file=sys.stderr)
@@ -481,7 +473,6 @@ def cmd_revoke(args):
 
 def cmd_rotate(args):
     """Replace the secret for an existing credential."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     vault = _vault()
     if not vault.has(args.name):
         print(f"Credential '{args.name}' not found.", file=sys.stderr)
@@ -518,7 +509,6 @@ def _format_rotation(entry, now):
 def cmd_list(args):
     """List all stored credentials."""
     import time
-    from agent_keychain.vault.keychain_vault import KeychainVault
     vault = _vault()
     creds = vault.list_credentials()
     if not creds:
@@ -542,7 +532,7 @@ def cmd_list(args):
             if grant_active(c, now):
                 print(f"      approval: GRANTED ({int(grant_remaining(c, now))}s left)")
             else:
-                print(f"      approval: REQUIRED (no open window) ⚠")
+                print("      approval: REQUIRED (no open window) ⚠")
         rotation = _format_rotation(c, now)
         if rotation:
             print(f"      rotation: {rotation}")
@@ -550,7 +540,6 @@ def cmd_list(args):
 
 def cmd_allow_domain(args):
     """Add one or more allowed domains to an existing credential."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     vault = _vault()
     entry = vault.get(args.name)
     if entry is None:
@@ -566,7 +555,6 @@ def cmd_allow_domain(args):
 
 def cmd_migrate(args):
     """Backfill allowed domains for credentials that have none, using their type."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     from agent_keychain.vault.domain_policy import infer_domains
     vault = _vault()
     backfilled, unmapped = [], []
@@ -664,7 +652,6 @@ def _provenance(event: dict) -> str:
 
 def cmd_audit(args):
     """Show recent credential-usage audit events."""
-    from agent_keychain.audit import audit_log
 
     if args.suspicious:
         groups = _audit_suspicious()
@@ -707,7 +694,6 @@ def _print_audit_events(events: list) -> None:
 
 def cmd_exec(args):
     """Run a command with a stored secret injected, without exposing it."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     from agent_keychain.audit import audit_log
     from agent_keychain import exec_runner
 
@@ -742,7 +728,6 @@ def cmd_exec(args):
 
 def cmd_allow_command(args):
     """Add allowed exec command(s) to an existing credential."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     vault = _vault()
     entry = vault.get(args.name)
     if entry is None:
@@ -777,7 +762,7 @@ def _existing_by_value(vault, value: str, service: str):
     return None
 
 
-def _enroll_file(vault, registry, path: str, found: list[dict], args, quiet: bool = False) -> dict:
+def _enroll_file(vault, registry, path: str, found: list[dict], args) -> dict:
     """Import the secrets of one KEY=value file and rewrite it in place.
 
     Gateway-capable services get a surrogate key and a base URL line so the
@@ -836,9 +821,7 @@ def _enroll_file(vault, registry, path: str, found: list[dict], args, quiet: boo
 
 def cmd_import(args):
     """Import secrets from a KEY=value file into the vault (and optionally rewrite it)."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     from agent_keychain.onboarding import parse_secret_lines
-    from agent_keychain.gateway.registry import Registry
     from agent_keychain.gateway.sweep import sweep, KIND_DOTENV
 
     path = os.path.realpath(os.path.expanduser(args.from_file))
@@ -908,7 +891,7 @@ def cmd_helper(args):
         return
     lay = hinst.layout(owner=args.owner, port=args.port or hinst.DEFAULT_PORT)
     if action == "plan":
-        print(f"agent-keychain helper install would, as root:")
+        print("agent-keychain helper install would, as root:")
         for step in hinst.plan(lay, python=args.python):
             print(f"  - {step}")
         return
@@ -983,7 +966,7 @@ def cmd_pending(args):
     for c in pending:
         left = int(c["expires_at"] - _time.time())
         print(f"{c['id']}  [{c['kind']}]  {c['summary']}  ({left}s left)")
-    print(f"\nApprove with: agent-keychain approve <id>   (or `agent-keychain approve` for the oldest)")
+    print("\nApprove with: agent-keychain approve <id>   (or `agent-keychain approve` for the oldest)")
 
 
 def cmd_approve(args):
@@ -1076,7 +1059,7 @@ def cmd_approver(args):
         apr.save_config(cfg)
         print(f"Approver ({kind}) set up. {note}")
         print(f"Public key written to {pub_path}")
-        print(f"\nEnroll it with the helper (first approver needs the administrator path):")
+        print("\nEnroll it with the helper (first approver needs the administrator path):")
         print(f"  sudo agent-keychain approver add --label {args.label or 'this-mac'} --public-key {pub_path}")
         return
     if action == "add":
@@ -1349,7 +1332,6 @@ def cmd_gateway(args):
 
 
 def cmd_keys(args):
-    from agent_keychain.gateway.registry import Registry
     registry = _registry()
     bindings = registry.list_bindings(include_revoked=args.all)
     if not bindings:
@@ -1369,7 +1351,6 @@ def cmd_keys(args):
 
 
 def cmd_revoke_key(args):
-    from agent_keychain.gateway.registry import Registry
     registry = _registry()
     matches = [b for b in registry.find_by_handle(args.handle.rstrip("…")) if b.active]
     if not matches:
@@ -1384,7 +1365,6 @@ def cmd_revoke_key(args):
 
 
 def cmd_alerts(args):
-    from agent_keychain.gateway.registry import Registry
     import time as _time
     registry = _registry()
     alerts = registry.pending_alerts()
@@ -1400,7 +1380,6 @@ def cmd_alerts(args):
 
 def cmd_budget(args):
     """Set or show a credential's gateway limits (daily spend / tokens / rpm / max output)."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     from agent_keychain.gateway.profiles import profile_for, limits_for
     vault = _vault()
     entry = vault.get(args.name)
@@ -1439,7 +1418,6 @@ def cmd_budget(args):
 def cmd_verify(args):
     """Run a command and report which surrogate keys it exercised."""
     import subprocess
-    from agent_keychain.gateway.registry import Registry
     command = list(args.verify_command)
     if command and command[0] == "--":
         command = command[1:]
@@ -1524,7 +1502,6 @@ def cmd_app(args):
 
 def cmd_delete(args):
     """Delete a credential from the OS keychain."""
-    from agent_keychain.vault.keychain_vault import KeychainVault
     vault = _vault()
     if vault.delete(args.name):
         print(f"Deleted '{args.name}'")

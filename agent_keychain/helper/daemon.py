@@ -239,7 +239,6 @@ class ControlServer:
         while waiting for a human: authorize under the lock, release it while
         the challenge is pending, then re-check and execute under the lock.
         """
-        from agent_keychain.helper.service import ServiceError
         mutating = request.op in _MUTATING_OPS
         lock = self._conditional_lock if mutating else _NullLock()
 
@@ -432,7 +431,7 @@ class _NullLock:
 # signed approval could otherwise enroll a user-readable software key that
 # then signs everything forever. Approver changes stay on the root path.
 _CHANGE_OPS = {"store", "delete", "rotate", "grant", "allow_domain", "issue_surrogate", "ack_alerts",
-               "set_scope", "set_budget", "set_approval_mode", "set_disabled"}
+               "set_scope", "set_budget", "set_approval_mode", "set_disabled", "set_audit_retention"}
 MAX_WAITERS_PER_CHALLENGE = 8
 APPROVAL_WAIT_SECONDS = 90
 # Everything that changes vault/registry policy state (reads and http_request
@@ -442,8 +441,9 @@ _MUTATING_OPS = _CHANGE_OPS | {"register_approver", "revoke_approver", "revoke",
                                "approve", "deny"}
 # Operations whose outcome (success or failure) is written to the audit log by
 # the control channel. `approve`, `deny` and `split` record themselves inside
-# the service with more detail; refusals of ANY operation are always recorded.
-_RECORDED_OPS = (_MUTATING_OPS | {"unsplit", "custody_pair"}) - {"approve", "deny"}
+# the service with more detail, as does `set_audit_retention` (old and new
+# value); refusals of ANY operation are always recorded.
+_RECORDED_OPS = (_MUTATING_OPS | {"unsplit", "custody_pair"}) - {"approve", "deny", "set_audit_retention"}
 _OP_NAME = re.compile(r"[a-z_]{1,40}")       # used with fullmatch: `$` alone would accept a trailing newline
 REFUSALS_PER_KEY_PER_MINUTE = 10
 
@@ -488,12 +488,28 @@ async def serve(service, owner_uid: int, control_sock: Optional[socket.socket] =
 
     if ready is not None:
         ready.set()
+    pruning = asyncio.get_running_loop().create_task(_prune_daily())
     try:
         async with server:
             await server.serve_forever()
     finally:
+        pruning.cancel()
         if runner is not None:
             await runner.cleanup()
+
+
+PRUNE_INTERVAL = 24 * 3600
+
+
+async def _prune_daily() -> None:
+    """Remove audit records past the chosen retention: once at start, then
+    daily. Does nothing while the setting is "keep everything"."""
+    while True:
+        try:
+            await asyncio.to_thread(audit_log.prune)
+        except Exception:
+            pass                      # never take the helper down over housekeeping
+        await asyncio.sleep(PRUNE_INTERVAL)
 
 
 def main(argv: Optional[list[str]] = None) -> None:

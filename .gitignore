@@ -20,10 +20,6 @@ build/
 anthropic_key.txt
 openai_key.txt
 
-# PoC reports (may contain sensitive patterns)
-poc/scan_report.json
-poc/exposure_report.json
-
 # OS files
 .DS_Store
 Thumbs.db

@@ -15,7 +15,7 @@ import json
 import os
 import subprocess
 import sys
-from typing import Callable, Optional
+from typing import Callable
 
 from agent_keychain.approvers import enroll_root
 

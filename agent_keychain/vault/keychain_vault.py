@@ -56,9 +56,6 @@ def load_fingerprint_cache() -> list[tuple[str, int, str]]:
         return []
 
 
-def fingerprint_cache_present() -> bool:
-    return os.path.isfile(fingerprint_cache_path())
-
 @dataclass
 class CredentialEntry:
     """Represents metadata for a stored credential. Secret values are never held here."""
@@ -138,7 +135,6 @@ class KeychainVault:
     Only non-sensitive metadata (name, type, timestamp) is kept in memory.
     """
 
-    SERVICE_NAME = "agent-keychain"
     METADATA_KEY = "_metadata"
 
     cache_repaired = False   # set when loading metadata had to rebuild the fingerprint cache

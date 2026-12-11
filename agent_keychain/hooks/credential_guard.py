@@ -409,7 +409,7 @@ class OutputRedactor:
 
         def _sub(m):
             nonlocal count
-            name, quote, value = m.group(1), m.group(2), m.group(3)
+            name, value = m.group(1), m.group(3)
             if not looks_like_secret_assignment(name, value):
                 return m.group(0)
             count += 1

@@ -26,7 +26,7 @@ REQUEST_DEADLINE = 600                    # seconds, long streams included
 OPS = {
     "hello", "list", "get", "fingerprints_count", "lookup_by_fingerprint",
     "http_request", "redact", "is_surrogate", "alert", "observe", "announce", "connections",
-    "audit", "audit_summary", "alerts", "ack_alerts", "keys", "revoke_key", "revoke",
+    "audit", "audit_summary", "audit_retention", "set_audit_retention", "alerts", "ack_alerts", "keys", "revoke_key", "revoke",
     "store", "delete", "rotate", "grant", "set_scope", "allow_domain", "set_budget", "set_disabled",
     "issue_surrogate", "backfill",
     "pending_approvals", "approve", "deny", "approvers", "register_approver", "revoke_approver",

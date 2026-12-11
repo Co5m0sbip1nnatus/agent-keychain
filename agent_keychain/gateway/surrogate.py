@@ -20,7 +20,6 @@ import secrets
 from agent_keychain.gateway.profiles import ServiceProfile
 
 TOKEN_BYTES = 32
-TOKEN_CHARS = 43  # base64url length of 32 bytes without padding
 
 # Whole tokens only: a surrogate with characters glued on was never issued.
 _CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-(?:ant-)?akc-[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")

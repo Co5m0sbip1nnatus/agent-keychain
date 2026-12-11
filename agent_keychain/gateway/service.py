@@ -48,10 +48,6 @@ def port() -> int:
     return int(load_config().get("port", DEFAULT_PORT))
 
 
-def base_url_for(profile) -> str:
-    return profile.base_url(port())
-
-
 # --- socket activation ------------------------------------------------------
 
 def inherited_socket() -> Optional[socket.socket]:

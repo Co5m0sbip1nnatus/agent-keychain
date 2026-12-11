@@ -8,7 +8,6 @@ as broken as one that blocks nothing.
 
 import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -310,7 +309,6 @@ def test_unguard_cannot_be_injected_from_the_command_line():
 # surrogate; a surrogate-shaped string it did not issue, or a real key with the
 # marker spliced in, is still a secret.
 
-import sys as _sys
 
 
 def _surrogate_env(tmp_path, monkeypatch):

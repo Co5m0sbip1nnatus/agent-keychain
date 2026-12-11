@@ -19,14 +19,21 @@ tests and for routing to a central location).
 
 import calendar
 import collections
+import contextlib
 import contextvars
 import json
 import os
 import secrets
+import tempfile
 import threading
 import time
 from collections import Counter
 from typing import Optional
+
+try:
+    import fcntl
+except ImportError:          # Windows: no advisory file locks, so no pruning either (see prune)
+    fcntl = None
 
 AUDIT_DIR = os.path.expanduser("~/.agent-keychain")
 DEFAULT_AUDIT_PATH = os.path.join(AUDIT_DIR, "audit.jsonl")
@@ -64,6 +71,35 @@ def reset_context(token) -> None:
 def audit_path() -> str:
     """Return the active audit log path (env override or default)."""
     return os.environ.get("AGENT_KEYCHAIN_AUDIT_LOG", DEFAULT_AUDIT_PATH)
+
+
+@contextlib.contextmanager
+def _write_lock():
+    """Held by every writer from before it opens the log until it has closed
+    it, and by the pruner while it replaces the file.
+
+    Pruning writes the records to keep into a new file and renames it over
+    the log. A writer that had the old file open across that rename would
+    append to a file nobody reads again. Taking this lock *before* opening
+    rules that out, and it keeps two writers' lines from interleaving.
+
+    Raises OSError if the lock cannot be taken: writing without it could put
+    a record where a removal makes it vanish, so the write fails instead
+    (and a request that must be recorded before it is sent is not sent).
+    Where the platform has no such locks there is no pruning either, and
+    writers go ahead as before.
+    """
+    if fcntl is None:
+        yield
+        return
+    path = audit_path() + ".lock"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)                 # closing the descriptor releases the lock
 
 
 def record(
@@ -116,10 +152,11 @@ def record(
     try:
         path = audit_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        # Open with owner-only perms; O_APPEND keeps concurrent writers safe.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a") as f:
-            f.write(json.dumps(event) + "\n")
+        with _write_lock():
+            # Open with owner-only perms; O_APPEND keeps concurrent writers safe.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a") as f:
+                f.write(json.dumps(event) + "\n")
     except OSError:
         # Auditing is best-effort; a logging failure must not block the request.
         pass
@@ -149,15 +186,16 @@ def record_attempt(credential: str, host: str, method: str) -> Optional[str]:
         path = audit_path()
         directory = os.path.dirname(path)
         os.makedirs(directory, exist_ok=True)
-        created = not os.path.exists(path)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            data = (json.dumps(event) + "\n").encode("utf-8")
-            if os.write(fd, data) != len(data):
-                return None
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with _write_lock():
+            created = not os.path.exists(path)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                data = (json.dumps(event) + "\n").encode("utf-8")
+                if os.write(fd, data) != len(data):
+                    return None
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         if created:
             # a new file's directory entry is not durable until the directory is synced
             dfd = os.open(directory, os.O_RDONLY)
@@ -217,7 +255,7 @@ def last_matching(predicate, limit: int) -> list:
     from collections import deque
     kept: deque = deque(maxlen=max(1, limit))
     try:
-        with open(audit_path(), "r") as f:
+        with open(audit_path(), "r", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -289,8 +327,9 @@ def is_writable() -> bool:
     try:
         path = audit_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.close(fd)
+        with _write_lock():           # a writer needs the lock as much as the file
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.close(fd)
         return True
     except OSError:
         return False
@@ -314,44 +353,50 @@ def read_events(
     whole — a caller asking for 20 events, or for one credential's history to
     apply a rate limit, must not pay for everything every client ever wrote.
     """
-    path = audit_path()
-    if not os.path.isfile(path):
+    # One open for both passes: opened twice, the passes could read two
+    # different files if the log is replaced by pruning in between.
+    try:
+        f = open(audit_path(), "r", errors="replace")     # a damaged line must not hide the rest
+    except OSError:
         return []
+    with f:
+        return _read_events(f, limit, credential, blocked_only, reported)
 
+
+def _read_events(f, limit, credential, blocked_only, reported) -> list[dict]:
     completed: set = set()
-    with open(path, "r") as f:
-        for line in f:
-            if '"rid"' not in line:          # cheap pre-filter: most lines never need parsing here
-                continue
-            try:
-                event = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if isinstance(event, dict) and event.get("rid") and event.get("decision") != ATTEMPT \
-                    and not event.get("reported"):
-                completed.add(event["rid"])
+    for line in f:
+        if '"rid"' not in line:          # cheap pre-filter: most lines never need parsing here
+            continue
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(event, dict) and event.get("rid") and event.get("decision") != ATTEMPT \
+                and not event.get("reported"):
+            completed.add(event["rid"])
 
     events = collections.deque(maxlen=limit) if limit and limit > 0 else []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("decision") == ATTEMPT and event.get("rid") in completed:
-                continue
-            if credential is not None and event.get("credential") != credential:
-                continue
-            if blocked_only and event.get("decision") != BLOCKED:
-                continue
-            if reported is not None and bool(event.get("reported")) != reported:
-                continue
-            events.append(event)
+    f.seek(0)
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("decision") == ATTEMPT and event.get("rid") in completed:
+            continue
+        if credential is not None and event.get("credential") != credential:
+            continue
+        if blocked_only and event.get("decision") != BLOCKED:
+            continue
+        if reported is not None and bool(event.get("reported")) != reported:
+            continue
+        events.append(event)
 
     return list(events)
 
@@ -362,6 +407,248 @@ def _parse_ts(ts: str) -> Optional[float]:
         return calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
     except (ValueError, TypeError):
         return None
+
+
+# --- retention --------------------------------------------------------------------------
+#
+# Records may be removed once they are older than a chosen number of days.
+# Nothing is removed unless a number has been chosen: the default is to keep
+# everything. The setting sits next to the log, so whoever owns the log owns
+# the setting (in helper mode, the helper's account and not the agent's).
+
+MIN_RETENTION_DAYS = 30          # the Monitoring page's longest fixed range; shorter would empty it
+MAX_RETENTION_DAYS = 3650
+RETENTION_REASON_PREFIX = "audit records removed"
+
+
+def retention_supported() -> bool:
+    """Removal needs the lock that writers take (see ``_write_lock``)."""
+    return fcntl is not None
+
+
+def retention_path() -> str:
+    return os.path.join(os.path.dirname(audit_path()), "audit-retention.json")
+
+
+def valid_retention(days) -> bool:
+    """None keeps everything; otherwise a whole number of days within bounds."""
+    if days is None:
+        return True
+    return isinstance(days, int) and not isinstance(days, bool) and MIN_RETENTION_DAYS <= days <= MAX_RETENTION_DAYS
+
+
+def get_retention() -> Optional[int]:
+    """Days records are kept, or None for "keep everything". A file that is
+    missing, unreadable or holds anything unexpected means None: when in
+    doubt nothing is deleted."""
+    try:
+        with open(retention_path(), "r") as f:
+            days = json.load(f).get("days")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return days if days is not None and valid_retention(days) else None
+
+
+def _sync_dir(directory: str) -> None:
+    """Make a rename in ``directory`` survive a crash. Raises OSError."""
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def set_retention(days: Optional[int]) -> None:
+    """Save the setting, durably, under the writers' lock: a removal that is
+    about to replace the log re-reads the setting under the same lock, so it
+    never acts on a period that has just been changed."""
+    if not valid_retention(days):
+        raise ValueError(f"retention must be {MIN_RETENTION_DAYS} to {MAX_RETENTION_DAYS} days, or none")
+    path = retention_path()
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    with _write_lock():
+        fd, tmp = tempfile.mkstemp(prefix=".audit-retention-", dir=directory)     # its own file per call, 0600
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump({"days": days}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        _sync_dir(directory)
+
+
+def oldest_ts() -> Optional[str]:
+    """Timestamp of the oldest record still in the log."""
+    try:
+        with open(audit_path(), "r", errors="replace") as f:
+            for line in f:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and _parse_ts(event.get("ts")) is not None:
+                    return event["ts"]
+    except OSError:
+        pass
+    return None
+
+
+def count_older(days: int, now: Optional[float] = None) -> int:
+    """How many records a retention of ``days`` would remove right now."""
+    cutoff = (time.time() if now is None else now) - days * 86400
+    try:
+        with open(audit_path(), "rb") as f:
+            return sum(1 for line in f if _expired(line, cutoff))
+    except OSError:
+        return 0
+
+
+def retention_info(preview_days: Optional[int] = None) -> dict:
+    """The setting and how far back the records go. ``preview_days`` adds how
+    many records that setting would remove, for showing before it is chosen."""
+    info = {"days": get_retention(), "oldest": oldest_ts(), "supported": retention_supported(),
+            "min_days": MIN_RETENTION_DAYS, "max_days": MAX_RETENTION_DAYS}
+    if preview_days is not None and valid_retention(preview_days):
+        info["would_remove"] = count_older(preview_days)
+    return info
+
+
+def apply_retention(days: Optional[int]) -> dict:
+    """Save the setting, leave a record of the change, and remove what is
+    already older. Raises ValueError for a value out of bounds, OSError if
+    the setting cannot be saved."""
+    before = get_retention()
+    set_retention(days)
+
+    def words(value):
+        return "never deleted" if value is None else f"kept for {value} days"
+    record("-", "audit:retention", CONTROL, ALLOWED,
+           f"audit retention changed: records are now {words(days)} (were {words(before)})",
+           extra={"control": True})
+    return {"days": days, "removed": prune(wait=True)}
+
+
+def _expired(line: bytes, cutoff: float) -> bool:
+    """Only a record with a readable timestamp older than the cutoff. A line
+    that cannot be read (damaged, not text) is kept: removing it would hide
+    that it was there."""
+    try:
+        event = json.loads(line)
+    except ValueError:                    # includes bytes that are not UTF-8
+        return False
+    if not isinstance(event, dict):
+        return False
+    ts = _parse_ts(event.get("ts"))
+    return ts is not None and ts < cutoff
+
+
+def prune(days: Optional[int] = None, now: Optional[float] = None, wait: bool = False) -> int:
+    """Remove records older than the retention period; returns how many.
+
+    The kept records are written to a new file which then replaces the log in
+    one step, with a record of the removal as its last line, so the removal
+    and its trace appear together. If anything fails before that step the log
+    is untouched.
+
+    Writers are held up only for that last step. The long part — reading the
+    whole log and writing the new file — runs without their lock, which is
+    safe because the log only grows: what was read stays as it was, and what
+    was appended meanwhile is copied across under the lock just before the
+    replacement.
+
+    ``days`` left out means the saved setting, which is then read again under
+    the lock: a removal that waited while the setting was changed does
+    nothing. One removal runs at a time; another either waits (``wait``) or
+    leaves it to the one already running.
+    """
+    saved = days is None
+    days = get_retention() if saved else days
+    if days is None or not valid_retention(days) or not retention_supported():
+        return 0
+    now = time.time() if now is None else now
+    path = audit_path()
+    try:
+        guard = os.open(path + ".prune.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return 0
+    try:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        return _prune(path, days, now, saved)
+    finally:
+        os.close(guard)
+
+
+def _prune(path: str, days: int, now: float, saved: bool) -> int:
+    cutoff = now - days * 86400
+    directory = os.path.dirname(path)
+    try:
+        src = open(path, "rb")
+    except OSError:
+        return 0
+    tmp = None
+    try:
+        with src:
+            inode = os.fstat(src.fileno()).st_ino
+            fd, tmp = tempfile.mkstemp(prefix=".audit-prune-", dir=directory)       # 0600
+            with os.fdopen(fd, "wb") as dst:
+                removed, offset = 0, 0
+                for line in src:
+                    if not line.endswith(b"\n"):
+                        break                      # still being written; taken with the rest below
+                    offset += len(line)
+                    if _expired(line, cutoff):
+                        removed += 1
+                    else:
+                        dst.write(line)
+                if not removed:
+                    return 0
+                dst.flush()
+                os.fsync(dst.fileno())             # the long sync, before anyone is made to wait
+                with _write_lock():
+                    if saved and get_retention() != days:
+                        return 0
+                    if os.stat(path).st_ino != inode:
+                        return 0                   # not the file that was read
+                    src.seek(offset)
+                    rest = src.read()              # appended since: recent by definition
+                    dst.write(rest)
+                    if rest and not rest.endswith(b"\n"):
+                        dst.write(b"\n")
+                    note = {
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                        "credential": "-", "host": "audit:retention", "method": CONTROL, "decision": ALLOWED,
+                        "reason": (f"{RETENTION_REASON_PREFIX}: {removed} older than "
+                                   f"{time.strftime('%Y-%m-%d', time.gmtime(cutoff))} (kept for {days} days)"),
+                        "control": True, "removed": removed,
+                    }
+                    dst.write((json.dumps(note) + "\n").encode("utf-8"))
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                    os.replace(tmp, path)
+                    tmp = None
+                    try:
+                        _sync_dir(directory)
+                    except OSError:
+                        pass                       # the records are removed either way; say how many
+                return removed
+    except OSError:
+        return 0
+    finally:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def count_recent(credential: str, window_seconds: int, decision: str = ALLOWED, now: Optional[float] = None) -> int:

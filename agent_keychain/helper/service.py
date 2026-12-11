@@ -17,7 +17,7 @@ from typing import Optional
 from agent_keychain import policy
 from agent_keychain.audit import audit_log
 from agent_keychain.gateway.dlp_stream import SecretMatcher
-from agent_keychain.gateway.profiles import profile_for, limits_for
+from agent_keychain.gateway.profiles import profile_for
 from agent_keychain.gateway.registry import Registry, RegistryError
 from agent_keychain.proxy.process_pool import run_isolated_request
 from agent_keychain.vault.domain_policy import infer_domains, WILDCARD
@@ -213,7 +213,10 @@ class HelperService:
         except ApprovalError as exc:
             raise ServiceError(exc.code, exc.message, status=429)
 
-    def change_before_state(self, args: dict) -> tuple[str, Optional[dict], int]:
+    def change_before_state(self, args: dict, op: Optional[str] = None) -> tuple[str, Optional[dict], int]:
+        if op == "set_audit_retention":
+            # not about a credential: what the human approves is "from this setting to that one"
+            return "-", {"audit_retention_days": audit_log.get_retention()}, 0
         name = args.get("name") or args.get("credential") or "-"
         self.vault.reload()
         entry = self.vault.get(name) if isinstance(name, str) else None
@@ -223,7 +226,9 @@ class HelperService:
     def create_change_challenge(self, op: str, args: dict) -> dict:
         from agent_keychain.helper import approval as A
         from agent_keychain.helper.approval import ApprovalError
-        name, before, version = self.change_before_state(args)
+        if op == "set_audit_retention":
+            self._check_retention(args.get("days"))
+        name, before, version = self.change_before_state(args, op)
         try:
             return self.approvals.create("policy_change", name, version, A.digest(A.change_descriptor(op, args, before)),
                                          A.change_summary(op, args))
@@ -233,7 +238,7 @@ class HelperService:
     def change_is_current(self, record: dict, op: str, args: dict) -> bool:
         """The before-state the human approved is still the live state."""
         from agent_keychain.helper import approval as A
-        _, before, _ = self.change_before_state(args)
+        _, before, _ = self.change_before_state(args, op)
         return A.digest(A.change_descriptor(op, args, before)) == A.statement_of(record).digest
 
     def dispatch_request(self, credential_name: str, url: str, method: str, body: str,
@@ -466,6 +471,27 @@ class HelperService:
             raise ServiceError("bad_args", "limit must be a number")
         seen = audit_log.last_matching(lambda e: bool(e.get("control") and e.get("client")), limit)
         return [{"ts": e.get("ts"), "client": e.get("client"), "peer": e.get("peer") or {}} for e in seen]
+
+    def audit_retention(self, preview_days: Optional[int] = None) -> dict:
+        """How long records are kept (None = never deleted) and how far back they go."""
+        return audit_log.retention_info(preview_days)
+
+    @staticmethod
+    def _check_retention(days) -> None:
+        if not audit_log.valid_retention(days):
+            raise ServiceError("bad_args", f"days must be {audit_log.MIN_RETENTION_DAYS} to "
+                                           f"{audit_log.MAX_RETENTION_DAYS}, or absent to keep everything")
+        if days is not None and not audit_log.retention_supported():
+            raise ServiceError("unsupported", "automatic removal of audit records is not available on this system")
+
+    def set_audit_retention(self, days: Optional[int] = None) -> dict:
+        """Choose how long records are kept; removes what is already older.
+        Who may shorten it is decided in authz (a human's approval)."""
+        self._check_retention(days)
+        try:
+            return audit_log.apply_retention(days)
+        except OSError as exc:
+            raise ServiceError("internal", f"could not save the setting: {type(exc).__name__}")
 
     def audit_summary(self, min_count: int = 2) -> list[dict]:
         """Repeated refusals grouped by credential and reason, computed here

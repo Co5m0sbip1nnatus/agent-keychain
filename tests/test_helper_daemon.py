@@ -518,7 +518,6 @@ class _FakeEnclave:
     _keys: dict = {}
 
     def __init__(self, signer, blob_path, approver_id=None, policy="biometry"):
-        from cryptography.hazmat.primitives.asymmetric import ec
         self.signer, self.blob_path, self.approver_id, self.policy = signer, blob_path, approver_id, policy
         blob = open(blob_path, "rb").read()
         self._key = _FakeEnclave._keys[blob]

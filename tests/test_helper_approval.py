@@ -3,7 +3,6 @@ approver: per-request and window modes, denial, expiry, signed policy
 changes replacing sudo, and rejection of revoked or wrong keys."""
 import base64
 import json
-import os
 import threading
 import time
 
@@ -284,7 +283,7 @@ def test_window_approval_lets_the_waiting_request_proceed(daemon, tmp_path):
 
 
 def test_worker_refuses_a_rotated_credential_under_an_old_approval(tmp_path, monkeypatch):
-    import subprocess, sys, json as _json
+    import json as _json
     monkeypatch.setenv("AGENT_KEYCHAIN_BACKEND", "file")
     monkeypatch.setenv("AGENT_KEYCHAIN_STORE", str(tmp_path / "store.json"))
     monkeypatch.setenv("AGENT_KEYCHAIN_FINGERPRINTS", str(tmp_path / "fp.json"))

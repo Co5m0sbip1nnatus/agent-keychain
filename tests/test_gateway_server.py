@@ -11,7 +11,6 @@ import asyncio
 import datetime as dt
 import json
 import os
-import sys
 
 import pytest
 from aiohttp import web

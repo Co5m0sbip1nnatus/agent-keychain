@@ -84,7 +84,7 @@ def test_set_allowed_domains(vault):
 # --- fingerprint cache (read by the per-call hook) ----------------------------
 
 def test_fingerprint_cache_is_atomic_private_and_rebuilt(tmp_path, monkeypatch):
-    import json, os, stat
+    import stat
     from agent_keychain.vault.keychain_vault import KeychainVault, load_fingerprint_cache
     monkeypatch.setenv("AGENT_KEYCHAIN_BACKEND", "file")
     monkeypatch.setenv("AGENT_KEYCHAIN_STORE", str(tmp_path / "store.json"))

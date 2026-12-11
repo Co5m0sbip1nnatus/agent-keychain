@@ -36,12 +36,11 @@ credential name/version) or of the effective policy change (before/after).
 
 import hashlib
 import json
-import os
 import secrets
 import sqlite3
 import time
 import urllib.parse
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from typing import Optional
 
 from cryptography.exceptions import InvalidSignature
@@ -53,7 +52,6 @@ KINDS = ("request", "window", "policy_change", "enrollment")
 CHALLENGE_TTL = 120          # seconds a pending challenge may be answered
 MAX_PENDING = 32             # outstanding challenges, total
 MAX_PENDING_PER_CREDENTIAL = 4
-MAX_WINDOW_SECONDS = 4 * 3600
 
 APPROVAL_MODES = ("quiet", "window", "per-request")
 
@@ -130,6 +128,13 @@ def change_summary(op: str, args: dict) -> str:
     """Full, un-truncated description of the effective change. A change whose
     arguments cannot be shown completely is refused rather than approved on a
     partial display (a hidden tail could carry `allow-any`)."""
+    if op == "set_audit_retention" and set(args) <= {"days"}:
+        # read by a person on the approval prompt: say what will happen
+        days = args.get("days")
+        if days is None:
+            return "set_audit_retention: never delete audit records"
+        return (f"set_audit_retention: keep audit records for {days} days; "
+                f"older records are deleted automatically")
     shown = {k: v for k, v in args.items() if k not in SECRET_ARGS}
     for k in SECRET_ARGS:
         if k in args:
@@ -345,7 +350,6 @@ class ApprovalStore:
     def latest_window_approval(self, credential: str, now: Optional[float] = None) -> Optional[dict]:
         """The most recent approved window statement still within its window,
         as a proof the custodian can verify (statement + signature + approver)."""
-        import base64
         now = time.time() if now is None else now
         r = self._conn.execute("SELECT * FROM challenges WHERE kind = 'window' AND credential = ? AND status = 'approved' "
                                "ORDER BY decided_at DESC LIMIT 1", (credential,)).fetchone()

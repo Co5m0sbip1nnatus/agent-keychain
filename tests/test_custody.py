@@ -15,8 +15,7 @@ import pytest
 from agent_keychain.custody import certs, protocol as P
 from agent_keychain.custody.client import CustodyClient, ensure_identity, identity_paths, save_custodian
 from agent_keychain.custody.custodian import CustodianStore, CustodianServer
-from agent_keychain.custody.share import split, combine
-from agent_keychain.helper.client import HelperError
+from agent_keychain.custody.share import combine
 from tests.test_helper_daemon import daemon, Daemon, OWNER, SECRET  # noqa: F401
 
 
@@ -197,7 +196,6 @@ def test_share_refresh_never_assembles_the_secret(daemon, custodian):
 
 
 def test_unpaired_client_cannot_even_connect(custodian, tmp_path):
-    import ssl
     intruder_key, intruder_cert = str(tmp_path / "i.key"), str(tmp_path / "i.crt")
     certs.generate_identity("intruder", intruder_key, intruder_cert)
     client = CustodyClient("127.0.0.1", custodian.port, custodian.cert, key_path=intruder_key, cert_path=intruder_cert)

@@ -21,7 +21,6 @@ sudo rule reachable by the agent would remove it.
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 ROOT_UID = 0
 
@@ -36,7 +35,7 @@ USER_OPS = {
     # record carries who connected as the kernel reports it, which is how the
     # app tells that an agent is really wired up
     "announce", "connections",
-    "audit", "audit_summary", "alerts", "keys", "revoke_key", "revoke",
+    "audit", "audit_summary", "audit_retention", "alerts", "keys", "revoke_key", "revoke",
     # approvals: listing is read-only; approve is gated by the approver's
     # signature inside the handler; deny only cancels work
     "pending_approvals", "approve", "deny", "approvers", "wait_approval",
@@ -50,7 +49,7 @@ ROOT_ONLY_OPS = {"store", "delete", "rotate", "grant", "allow_domain", "issue_su
                  # trusting a custodian, or bringing a split credential back whole, are trust decisions
                  "custody_pair", "unsplit"}
 # Operations whose verdict depends on whether they widen or narrow.
-CONDITIONAL_OPS = {"set_scope", "set_budget", "set_approval_mode", "set_disabled"}
+CONDITIONAL_OPS = {"set_scope", "set_budget", "set_approval_mode", "set_disabled", "set_audit_retention"}
 
 
 @dataclass
@@ -109,7 +108,24 @@ def authorize(op: str, args: dict, peer: Peer, entry=None) -> None:
         if args.get("disabled") is not True:
             raise Denied(op, "would switch a disabled credential back on; run it with sudo")
         return
+    if op == "set_audit_retention":
+        # keeping records longer only adds; keeping them for less time deletes
+        # evidence of what an agent tried, which the agent must not decide
+        if _retention_shortens(args):
+            raise Denied(op, "would delete audit records sooner; run it with sudo")
+        return
     raise Denied(op, "not permitted for the user peer")
+
+
+def _retention_shortens(args: dict) -> bool:
+    from agent_keychain.audit import audit_log
+    new = args.get("days")
+    if new is None:
+        return False                        # keep everything
+    if not audit_log.valid_retention(new):
+        return True
+    current = audit_log.get_retention()
+    return current is None or new < current
 
 
 _MODE_RANK = {"quiet": 0, "window": 1, "per-request": 2}
@@ -161,11 +177,3 @@ def _budget_widens(args: dict, entry) -> bool:
         if value is not None and value > now:
             return True
     return False
-
-
-def describe(op: str) -> str:
-    if op in USER_OPS:
-        return "user"
-    if op in ROOT_ONLY_OPS:
-        return "root"
-    return "user if narrowing, root if widening"
