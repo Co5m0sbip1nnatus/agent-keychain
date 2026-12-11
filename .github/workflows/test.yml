@@ -35,24 +35,3 @@ jobs:
         run: |
           source venv/bin/activate
           python -m pytest tests/ -v
-
-  # Windows is a stated target but not yet validated end to end: the hook is
-  # pure Python and the DLP/registry/onboarding code is OS-neutral, so those
-  # suites run here to surface regressions. The gateway service (launchd /
-  # systemd) and POSIX file-permission semantics are out of scope on this
-  # runner, which is why the job is advisory for now.
-  windows-experimental:
-    runs-on: windows-latest
-    continue-on-error: true
-    env:
-      AGENT_KEYCHAIN_BACKEND: file
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: |
-          pip install -e ".[dev]"
-      - name: Run OS-neutral suites
-        run: python -m pytest tests/test_hook.py tests/test_gateway_dlp.py tests/test_gateway_registry.py tests/test_onboarding.py tests/test_guard.py -v
