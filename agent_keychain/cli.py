@@ -1512,20 +1512,21 @@ def cmd_delete(args):
 def main():
     parser = argparse.ArgumentParser(
         prog="agent-keychain",
-        description="Credential isolation framework for AI coding agents",
+        description="Keep API keys in a vault your AI agent can use but not read. "
+                    "On a Mac the Agent Keychain app does the everyday work; these commands cover the rest.",
     )
     sub = parser.add_subparsers(dest="command")
 
     # install
-    sub.add_parser("install", help="Install credential guard hook for Claude Code")
+    sub.add_parser("install", help="Install the guard hook for Claude Code")
 
     sub.add_parser("doctor", help="Verify every protection layer is wired up")
 
     # uninstall
-    sub.add_parser("uninstall", help="Remove credential guard hook")
+    sub.add_parser("uninstall", help="Remove the guard hook")
 
     # store
-    p_store = sub.add_parser("store", help="Store a credential in the OS keychain")
+    p_store = sub.add_parser("store", help="Store a credential in the vault")
     p_store.add_argument("name", help="Credential name (e.g. github-personal)")
     p_store.add_argument("--type", required=True, dest="service_type", help="Service type (e.g. github, aws)")
     p_store.add_argument("--description", default="", help="Optional description")
@@ -1621,7 +1622,7 @@ def main():
                           help="Do not issue surrogate keys; scrub every secret with the marker")
 
     # helper (separate-account daemon)
-    p_helper = sub.add_parser("helper", help="Run the credential holder under its own OS account")
+    p_helper = sub.add_parser("helper", help="The vault under its own OS account: plan, install, status, migrate, uninstall")
     p_helper.add_argument("helper_action", choices=["plan", "install", "uninstall", "status", "migrate", "build-wheelhouse"])
     p_helper.add_argument("target", nargs="?", default="./wheelhouse", help="build-wheelhouse: output directory")
     p_helper.add_argument("--owner", default=None, help="Installation owner account (default: the sudo caller)")
@@ -1715,11 +1716,11 @@ def main():
                         help="Additional file to scan (repeatable)")
 
     # delete
-    p_ui = sub.add_parser("ui", help="Open the local app: manage keys and see where each was used")
+    p_ui = sub.add_parser("ui", help="Open the app in a browser tab: manage keys and see where each was used")
     p_ui.add_argument("--port", type=int, default=7421, help="Loopback port to listen on (default: 7421)")
     p_ui.add_argument("--no-open", action="store_true", help="Print the URL instead of opening a browser")
 
-    sub.add_parser("app", help="Open the local app in its own window (needs: pip install 'agent-keychain[app]')")
+    sub.add_parser("app", help="Open the app in its own window (from source: pip install 'agent-keychain[app]')")
 
     p_delete = sub.add_parser("delete", help="Delete a credential")
     p_delete.add_argument("name", help="Credential name to delete")

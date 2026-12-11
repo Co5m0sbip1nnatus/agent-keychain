@@ -5,8 +5,9 @@ __pycache__/
 venv/
 .venv/
 *.egg-info/
+.pytest_cache/
 
-# Build artifacts
+# Build output
 dist/
 build/
 
@@ -16,31 +17,15 @@ build/
 *.key
 *.pem
 
-# API keys
-anthropic_key.txt
-openai_key.txt
-
-# OS files
+# OS and editors
 .DS_Store
 Thumbs.db
-
-# Docker
-.docker/
-
-# IDE / Editor
 .vscode/
 .idea/
 
-# Claude Code local settings
+# Agent settings that belong to one machine
 .claude/
 .mcp.json
 
 # Logs
 *.log
-
-# Reference materials
-*.pdf
-blackhat_text.txt
-
-# Internal design notes (Claude x Codex meeting records) are not part of the product
-docs/meetings/
