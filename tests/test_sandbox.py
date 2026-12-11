@@ -1,6 +1,5 @@
 """Tests for the best-effort OS sandbox (macOS sandbox-exec)."""
 import subprocess
-import sys
 import pytest
 from agent_keychain import sandbox, exec_runner
 from agent_keychain.vault.keychain_vault import KeychainVault

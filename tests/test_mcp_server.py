@@ -29,17 +29,17 @@ def test_list_available_credentials(setup_credential):
 
 def test_secure_http_request_rejects_http():
     """HTTP (non-HTTPS) URLs should be rejected."""
-    result = secure_http_request("any", "http://example.com")
+    result = secure_http_request("any", "http://example.com", purpose="test")
     assert "HTTPS" in result
 
 def test_secure_http_request_invalid_method():
     """Invalid HTTP methos should be rejected."""
-    result = secure_http_request("any", "https://example.com", method="INVALID")
+    result = secure_http_request("any", "https://example.com", method="INVALID", purpose="test")
     assert "Error" in result
 
 def test_secure_http_request_missing_credential():
     """Non-existent credential should return an error."""
-    result = secure_http_request("nonexistent", "https://api.github.com")
+    result = secure_http_request("nonexistent", "https://api.github.com", purpose="test")
     assert "not found" in result
 
 
@@ -57,7 +57,7 @@ def test_domain_binding_blocks_other_host(github_credential):
     The request is rejected before any subprocess/network call, so this
     makes no outbound connection.
     """
-    result = secure_http_request("test-domain", "https://evil.com")
+    result = secure_http_request("test-domain", "https://evil.com", purpose="test")
     assert "not allowed" in result
     assert "github.com" in result  # error tells the user what IS allowed
 
@@ -66,7 +66,7 @@ def test_domain_binding_blocks_when_no_domains():
     """A credential with no allowed domains is blocked by default."""
     vault.store("test-nodomain", "fake-token", "test")  # unknown type, no domains
     try:
-        result = secure_http_request("test-nodomain", "https://api.github.com")
+        result = secure_http_request("test-nodomain", "https://api.github.com", purpose="test")
         assert "no allowed domains" in result
     finally:
         vault.delete("test-nodomain")
@@ -76,7 +76,7 @@ def test_blocked_request_is_audited(tmp_path, monkeypatch, github_credential):
     """A blocked request must leave a 'blocked' entry in the audit log."""
     from agent_keychain.audit import audit_log
     monkeypatch.setenv("AGENT_KEYCHAIN_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
-    secure_http_request("test-domain", "https://evil.com")
+    secure_http_request("test-domain", "https://evil.com", purpose="test")
     events = audit_log.read_events(blocked_only=True)
     assert any(e["host"] == "evil.com" and e["credential"] == "test-domain" for e in events)
 
@@ -92,19 +92,19 @@ def scoped_credential():
 
 
 def test_scope_blocks_disallowed_method(scoped_credential):
-    result = secure_http_request("test-scope", "https://api.github.com/repos/o/n", method="DELETE")
+    result = secure_http_request("test-scope", "https://api.github.com/repos/o/n", method="DELETE", purpose="test")
     assert "method" in result and "not allowed" in result
 
 
 def test_scope_blocks_disallowed_path(scoped_credential):
-    result = secure_http_request("test-scope", "https://api.github.com/users/me", method="GET")
+    result = secure_http_request("test-scope", "https://api.github.com/users/me", method="GET", purpose="test")
     assert "path" in result and "not allowed" in result
 
 
 def test_smuggling_guard_blocks_secret_in_body(github_credential):
     """A second secret hidden in the request body must be blocked before sending."""
     leak = "ghp_" + "A" * 36
-    result = secure_http_request("test-domain", "https://api.github.com/x", method="POST", body=leak)
+    result = secure_http_request("test-domain", "https://api.github.com/x", method="POST", body=leak, purpose="test")
     assert "blocked" in result and "credential material" in result
 
 
@@ -117,7 +117,7 @@ def test_rate_limit_blocks_over_limit():
         # Pre-seed two allowed events within the window so the limit is reached.
         audit_log.record("test-rl", "api.github.com", "GET", audit_log.ALLOWED, "ok", status=200, success=True)
         audit_log.record("test-rl", "api.github.com", "GET", audit_log.ALLOWED, "ok", status=200, success=True)
-        result = secure_http_request("test-rl", "https://api.github.com/x", method="GET")
+        result = secure_http_request("test-rl", "https://api.github.com/x", method="GET", purpose="test")
         assert "rate limit" in result
     finally:
         vault.delete("test-rl")

@@ -14,21 +14,55 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from agent_keychain.vault.keychain_vault import KeychainVault
-from agent_keychain.vault.domain_policy import host_allowed, extract_host
-from agent_keychain.vault.request_scope import method_allowed, path_allowed, extract_path
-from agent_keychain.vault.approval import is_blocked_pending_approval
 from agent_keychain.guard.credential_guard import redact, scan
 from agent_keychain.proxy.process_pool import run_isolated_request
 from agent_keychain.audit import audit_log
 from agent_keychain.logging.logger import get_logger
 
 log = get_logger("mcp")
-vault = KeychainVault()
 mcp = FastMCP("agent-keychain")
+
+
+class _LazyVault:
+    """User-mode vault, opened on first use. In helper mode it is never
+    opened: a broken or absent local keyring must not stop the MCP server
+    when the helper is the credential holder."""
+
+    def __init__(self):
+        self._vault = None
+
+    def _real(self):
+        if self._vault is None:
+            self._vault = KeychainVault()
+        return self._vault
+
+    def __getattr__(self, name):
+        return getattr(self._real(), name)
+
+
+vault = _LazyVault()
+
+def _helper():
+    """In helper mode every credential operation goes to the daemon (fail closed)."""
+    from agent_keychain.helper import client as helper_client
+    if not helper_client.helper_mode():
+        return None
+    return helper_client.HelperClient.from_config()
+
 
 @mcp.tool()
 def check_connection() -> str:
     """Check if the Agent Keychain proxy is running and accessible."""
+    try:
+        h = _helper()
+    except Exception as exc:
+        return f"Agent Keychain helper mode is configured but the helper is unreachable: {exc}"
+    if h is not None:
+        try:
+            info = h.hello()
+        except Exception as exc:
+            return f"Agent Keychain helper mode is configured but the helper is unreachable: {exc}"
+        return f"Agent Keychain is active (helper mode). {info.get('credentials', 0)} credential(s) available."
     vault.reload()
     count = len(vault.list_credentials())
     return f"Agent Keychain is active. {count} credential(s) available."
@@ -40,18 +74,23 @@ def list_available_credentials() -> str:
     No secret values are ever returned -- only names and types.
     Use this to discover which credentials are available before making requests.
     """
-    vault.reload()
-    creds = vault.list_credentials()
+    try:
+        h = _helper()
+        if h is not None:
+            creds = [(c["name"], c["service_type"]) for c in h.call("list")]
+        else:
+            vault.reload()
+            creds = [(c.name, c.service_type) for c in vault.list_credentials()]
+    except Exception as exc:
+        return f"Error: Agent Keychain helper unreachable — {exc}"
     if not creds:
-        return "No credentials stored. Use the CLI to add credentials first."
-    
-    result = []
-    for c in creds:
-        result.append(f"- {c.name} (type: {c.service_type})")
-    return "Available credentials:\n" + "\n".join(result)
+        return ("No keys are stored yet. Ask the human to add one in the Agent Keychain app "
+                "(Keys, then Add Key). You cannot add keys yourself.")
+    return "Available credentials:\n" + "\n".join(f"- {name} (type: {service})" for name, service in creds)
 
 @mcp.tool()
-def secure_http_request(credential_name: str, url: str, method: str = "GET", body: str = "") -> str:
+def secure_http_request(credential_name: str, url: str, method: str = "GET", body: str = "", *,
+                        purpose: str) -> str:
     """
     Make an authenticated HTTP request using a stored credential.
     The credential is injected into the Authorization header by the proxy --
@@ -63,149 +102,90 @@ def secure_http_request(credential_name: str, url: str, method: str = "GET", bod
     Args:
         credential_name: Name of the stored credential to use (see list_available_credentials)
         url: The HTTPS URL to request
+        purpose: In one sentence, say what this request will do for the user. Include the
+            task or resource when useful, for example "Fetch open pull requests for the
+            site repository." Do not include secrets, full URLs, or request bodies.
+            The human reads this later next to the request.
         method: HTTP method (GET, POST, PUT, DELETE, PATCH)
         body: Optional JSON request body for POST/PUT/PATCH requests
     """
-    # Validate URL scheme to prevent SSRF / plaintext downgrade. Audited like
-    # every other rejection — a downgrade attempt is a probing signal too.
-    if not url.startswith("https://"):
-        audit_log.record(credential_name, extract_host(url), method.upper(),
-                         audit_log.BLOCKED, "non-https url")
-        return "Error: Only HTTPS URLs are allowed for security."
-    
-    # Validate HTTP method
-    allowed_methods = {"GET", "POST", "PUT", "DELETE", "PATCH"}
-    method = method.upper()
-    if method not in allowed_methods:
-        return f"Error: Method must be one of {', '.join(sorted(allowed_methods))}"
+    purpose = " ".join(str(purpose or "").split())
+    if not purpose:
+        # Asked for before anything reaches the vault: this is not a decision
+        # about the key, and it is not counted as a blocked request.
+        return ("Error: add a purpose before requesting this key. For example: "
+                "'Fetch open pull requests for the site repository.'")
+    project = _project()
+    # Helper mode: the daemon owns the vault, the policy decision, the worker
+    # and the audit trail; this process never touches a secret. If the helper
+    # is configured but down, refuse rather than fall back to a local vault.
+    try:
+        h = _helper()
+    except Exception as exc:
+        return f"Error: Agent Keychain helper unreachable (fail-closed) — {exc}"
+    if h is not None:
+        from agent_keychain.helper.client import HelperUnavailable
+        try:
+            return h.http_request(credential_name, url, method, body, purpose=purpose, project=project)
+        except HelperUnavailable as exc:
+            return f"Error: Agent Keychain helper unreachable (fail-closed; no user-mode fallback) — {exc}"
+        except Exception as exc:
+            return f"Error: Agent Keychain helper request failed — {exc}"
 
-    # Parse the destination host up front so it can be audited even on rejection.
-    host = extract_host(url)
+    # User mode: the same gauntlet, run here.
+    token = audit_log.set_context(_stated(purpose, project))
+    try:
+        return _user_mode_request(credential_name, url, method, body)
+    finally:
+        audit_log.reset_context(token)
 
-    # Pick up any credentials added/changed by the CLI since the server started.
-    vault.reload()
 
-    # Check credential exists before spawning subprocess
-    entry = vault.get(credential_name)
-    if entry is None:
-        audit_log.record(credential_name, host, method, audit_log.BLOCKED, "credential not found")
-        return f"Error: Credential '{credential_name}' not found. Use list_available_credentials to see available options."
+def _stated(purpose: str, project: str) -> dict:
+    """The agent's words as they may be kept in the audit log: the whole value
+    redacted first, then bounded; left out if that could not be done."""
+    out = {}
+    for key, value, limit in (("purpose", purpose, 200), ("project", project, 120)):
+        if not value or len(value) > 4096:
+            continue
+        try:
+            from agent_keychain.gateway.dlp_stream import SecretMatcher
+            vault.reload()
+            text = SecretMatcher(vault.secret_fingerprints()).redact(value)[0]    # the stored keys themselves
+            text = redact(text)[0]                                                # and anything key-shaped
+        except Exception:
+            continue
+        text = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())[:limit]
+        if text:
+            out[key] = text
+    return out
 
-    if not host:
-        audit_log.record(credential_name, host, method, audit_log.BLOCKED, "unparseable url")
-        return f"Error: Could not parse a hostname from '{url}'."
 
-    # Human-in-the-loop: a credential marked require_approval is blocked unless a
-    # human has opened a time-limited grant window.
-    import time as _time
-    if is_blocked_pending_approval(entry, _time.time()):
-        audit_log.record(credential_name, host, method, audit_log.BLOCKED, "awaiting approval")
-        return (
-            f"Error: credential '{credential_name}' requires human approval and no grant window is open. "
-            f"A human must run: agent-keychain grant {credential_name} --for 5m"
-        )
+def _project() -> str:
+    """The folder this server was started in — the agent session's project —
+    written with ~. Reported by this process, so a claim, not an observation."""
+    try:
+        path, home = os.getcwd(), os.path.expanduser("~")
+    except OSError:
+        return ""
+    if path == home or path.startswith(home + os.sep):
+        path = "~" + path[len(home):]
+    return path[:120]
 
-    # Fail closed on auditability: ordinary credentials tolerate a logging
-    # failure (auditing is best-effort), but an approval-gated credential
-    # exists precisely because its use must be accountable — using it
-    # unauditably would be worse than not using it.
-    if entry.require_approval and not audit_log.is_writable():
-        return (
-            f"Error: the audit log is not writable and credential '{credential_name}' "
-            f"requires an audit trail — refusing to proceed (fail-closed). "
-            f"Fix the audit log path and retry."
-        )
 
-    # Enforce domain binding: a credential may only be used against the
-    # domains it is bound to. This prevents a prompt-injected agent from
-    # exfiltrating the token by pointing the request at an arbitrary host.
-    if not host_allowed(host, entry.allowed_domains):
-        if not entry.allowed_domains:
-            audit_log.record(credential_name, host, method, audit_log.BLOCKED, "no allowed domains")
-            log.warning("Blocked request: credential '%s' has no allowed domains (host: %s)", credential_name, host)
-            return (
-                f"Error: credential '{credential_name}' has no allowed domains, "
-                f"so it is blocked from all requests (deny-by-default). "
-                f"Run: agent-keychain migrate  (to backfill from service type)  or  "
-                f"agent-keychain allow-domain {credential_name} --allowed-domain {host}"
-            )
-        audit_log.record(credential_name, host, method, audit_log.BLOCKED, "host not in allowed domains")
-        log.warning("Blocked request: credential '%s' not allowed to call '%s' (allowed: %s)", credential_name, host, ", ".join(entry.allowed_domains))
-        return (
-            f"Error: credential '{credential_name}' is not allowed to call '{host}'. "
-            f"Allowed: {', '.join(entry.allowed_domains)}. "
-            f"To permit: agent-keychain allow-domain {credential_name} --allowed-domain {host}"
-        )
+def _user_mode_request(credential_name: str, url: str, method: str, body: str) -> str:
+    from agent_keychain import policy
+    from agent_keychain.helper.service import outcome_text
+    rejection, entry, host, method = policy.evaluate(vault, credential_name, url, method, body)
+    if rejection is not None:
+        if rejection.audited:
+            audit_log.record(credential_name, host, method, audit_log.BLOCKED, rejection.audit_reason)
+            log.warning("Blocked request: %s %s (%s)", method, host, rejection.audit_reason)
+        return rejection.message
 
-    # Enforce least-privilege request scope (method + path), if set.
-    if not method_allowed(method, entry.allowed_methods):
-        audit_log.record(credential_name, host, method, audit_log.BLOCKED, "method not in scope")
-        return (
-            f"Error: credential '{credential_name}' is not allowed to use method '{method}'. "
-            f"Allowed: {', '.join(entry.allowed_methods)}."
-        )
-    path = extract_path(url)
-    if not path_allowed(path, entry.allowed_paths):
-        audit_log.record(credential_name, host, method, audit_log.BLOCKED, "path not in scope")
-        return (
-            f"Error: credential '{credential_name}' is not allowed to access path '{path}'. "
-            f"Allowed: {', '.join(entry.allowed_paths)}."
-        )
-
-    # Outbound secret-smuggling guard: block if the URL or body carries OTHER
-    # credentials. This stops a prompt-injected agent from exfiltrating a
-    # second secret by hiding it in a request to an otherwise-allowed host.
-    smuggled = scan(url + "\n" + body)
-    if smuggled:
-        kinds = ", ".join(f["type"] for f in smuggled)
-        audit_log.record(credential_name, host, method, audit_log.BLOCKED, f"secret in request ({kinds})")
-        log.warning("Blocked request: credential material detected in outbound request (%s)", kinds)
-        return (
-            f"Error: request blocked — it contains what looks like credential material "
-            f"({kinds}) in the URL or body. Secrets must not be sent through this proxy."
-        )
-
-    # Enforce a per-credential rate limit (requests per 60s), if set.
-    if entry.rate_limit_per_min:
-        recent = audit_log.count_recent(credential_name, 60, decision=audit_log.ALLOWED)
-        if recent >= entry.rate_limit_per_min:
-            audit_log.record(credential_name, host, method, audit_log.BLOCKED, "rate limit exceeded")
-            log.warning("Blocked request: credential '%s' over rate limit (%d/min)", credential_name, entry.rate_limit_per_min)
-            return (
-                f"Error: credential '{credential_name}' has exceeded its rate limit "
-                f"of {entry.rate_limit_per_min} requests/min. Try again shortly."
-            )
-
-    auth_type = entry.auth_type
-
-    # Run the HTTP request in an isolated subprocess.
-    # The credential is retrieved, used, and scrubbed entirely within
-    # the subprocess — it never enters the MCP server's memory.
     import json
-    raw = run_isolated_request(
-        credential_name=credential_name,
-        url=url,
-        method=method,
-        body=body,
-        auth_type=auth_type,
-    )
-    result = json.loads(raw)
-
-    if result.get("success"):
-        audit_log.record(credential_name, host, method, audit_log.ALLOWED, "ok",
-                         status=result.get("status"), success=True)
-        redacted = result.get("redacted") or []
-        header = ""
-        if redacted:
-            kinds = ", ".join(sorted(set(redacted)))
-            log.info("Redacted %s from response of %s %s", kinds, method, host)
-            header = f"[Response DLP: redacted {kinds} from the response]\n\n"
-        return f"{header}Status: {result['status']}\n\n{result['body']}"
-    else:
-        audit_log.record(credential_name, host, method, audit_log.ALLOWED, result.get("error", "request failed"),
-                         status=result.get("status"), success=False)
-        log.warning("Request failed for %s %s: %s", method, url, result.get("error", "unknown"))
-        return f"Error: {result.get('error', 'Request failed')}"
+    raw = run_isolated_request(credential_name=credential_name, url=url, method=method, body=body,
+                               auth_type=entry.auth_type)
+    return outcome_text(credential_name, host, method, json.loads(raw))
 
 @mcp.tool()
 def safe_read_file(file_path: str) -> str:
@@ -273,5 +253,19 @@ def scan_file_for_secrets(file_path: str) -> str:
     return result
 
 
+def _announce() -> None:
+    """Tell the helper this server has started. The helper records who
+    connected as the operating system reports it (this process and the agent
+    that launched it); the app shows that as "your agent is connected".
+    Best effort: a helper that is down is reported by the tools themselves."""
+    try:
+        h = _helper()
+        if h is not None:
+            h.call("announce", client="mcp")
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    _announce()
     mcp.run(transport="stdio")

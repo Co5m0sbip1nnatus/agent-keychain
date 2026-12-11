@@ -45,6 +45,14 @@ def run(vault, credential_name: str, env_names: list[str], command: list[str], s
     if entry is None:
         return {"ok": False, "error": f"credential '{credential_name}' not found", "blocked": False}
 
+    if getattr(entry, "disabled", False):
+        return {
+            "ok": False,
+            "blocked": True,
+            "error": (f"credential '{credential_name}' is disabled. Only a human can switch it back on, "
+                      f"in the Agent Keychain app (agent-keychain ui)."),
+        }
+
     if is_blocked_pending_approval(entry, time.time()):
         return {
             "ok": False,

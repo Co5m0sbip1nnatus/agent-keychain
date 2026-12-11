@@ -49,6 +49,8 @@ def run_isolated_request(
     body: str = "",
     auth_type: Optional[str] = None,
     timeout: int = DEFAULT_TIMEOUT,
+    expected_version: Optional[int] = None,
+    approval: Optional[dict] = None,
 ) -> str:
     """
     Spawn a short-lived subprocess to make a credential-bearing HTTP request.
@@ -83,6 +85,10 @@ def run_isolated_request(
     }
     if auth_type is not None:
         payload["auth_type"] = auth_type
+    if expected_version is not None:
+        payload["expected_version"] = int(expected_version)
+    if approval:
+        payload["approval"] = approval        # proof the custodian can verify (statement + signature)
 
     stdin_data = json.dumps(payload)
 

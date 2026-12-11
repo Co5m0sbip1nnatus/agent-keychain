@@ -23,6 +23,7 @@ SERVICE_DOMAIN_MAP: dict[str, list[str]] = {
     "stripe": ["api.stripe.com"],
     "openai": ["api.openai.com"],
     "anthropic": ["api.anthropic.com"],
+    "openrouter": ["openrouter.ai"],
     "slack": ["slack.com"],
     "npm": ["registry.npmjs.org"],
     "sendgrid": ["api.sendgrid.com"],

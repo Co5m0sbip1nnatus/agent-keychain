@@ -1,0 +1,167 @@
+#!/bin/sh
+# Agent Keychain installer for macOS.
+#
+# What it does, in order:
+#   1. As you: downloads two files into a temporary folder: a standalone
+#      Python and the Agent Keychain release bundle for this Mac.
+#   2. Asks for your password once (sudo) and, as root:
+#        - copies both files to a folder only root can enter and checks their
+#          SHA-256 there against the values written in this script;
+#        - installs that Python under
+#          /Library/Application Support/agent-keychain/python (root-owned);
+#        - runs Agent Keychain's own installer, which creates the separate
+#          account that holds your keys, installs the code root-owned, starts
+#          the helper, and puts "Agent Keychain" in /Applications.
+#   3. Opens the app. Everything after this is done in the app.
+#
+# Nothing of yours that is already on this Mac (your own Python, pip
+# packages, shell settings) is run as root.
+#
+# This file is generated for one release: the hashes below belong to it.
+
+set -eu
+
+VERSION="@VERSION@"
+BUNDLE_URL_BASE="https://github.com/Co5m0sbip1nnatus/agent-keychain/releases/download/v${VERSION}"
+PY_VERSION="@PY_VERSION@"
+PY_BUILD="@PY_BUILD@"
+PY_URL_BASE="https://github.com/astral-sh/python-build-standalone/releases/download/${PY_BUILD}"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+[ "$(/usr/bin/uname -s)" = "Darwin" ] || die "this installer is for macOS."
+[ "$(/usr/bin/id -u)" != "0" ] || die "run this as yourself, not with sudo. It asks for your password when it needs it."
+
+case "$(/usr/bin/uname -m)" in
+  arm64)
+    ARCH="arm64"; PY_ARCH="aarch64"
+    BUNDLE_SHA="@BUNDLE_SHA_ARM64@"
+    PY_SHA="@PY_SHA_ARM64@" ;;
+  x86_64)
+    ARCH="x86_64"; PY_ARCH="x86_64"
+    BUNDLE_SHA="@BUNDLE_SHA_X86_64@"
+    PY_SHA="@PY_SHA_X86_64@" ;;
+  *) die "unsupported processor: $(/usr/bin/uname -m)" ;;
+esac
+case "$BUNDLE_SHA" in
+  ""|*@*) die "this release has no bundle for $ARCH Macs." ;;
+esac
+
+major=$(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d. -f1)
+[ "$major" -ge 12 ] || die "macOS 12 or later is needed (this Mac has $(/usr/bin/sw_vers -productVersion))."
+
+# Files already on disk can be used instead of downloading (they are checked
+# against the same hashes): --bundle FILE, --python-archive FILE.
+BUNDLE_FILE=""; PY_FILE=""; OPEN_APP=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bundle) [ $# -ge 2 ] || die "--bundle needs a file"; BUNDLE_FILE=$2; shift 2 ;;
+    --python-archive) [ $# -ge 2 ] || die "--python-archive needs a file"; PY_FILE=$2; shift 2 ;;
+    --no-open) OPEN_APP=0; shift ;;
+    *) die "unknown option: $1" ;;
+  esac
+done
+
+WORK=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/agent-keychain-install.XXXXXX")
+trap '/bin/rm -rf "$WORK"' EXIT
+
+fetch() {  # url, destination
+  /usr/bin/curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --output "$2" "$1" \
+    || die "could not download $1"
+}
+
+say "Agent Keychain ${VERSION} for macOS (${ARCH})"
+if [ -z "$PY_FILE" ]; then
+  say "Downloading Python ${PY_VERSION}..."
+  PY_FILE="$WORK/python.tar.gz"
+  fetch "${PY_URL_BASE}/cpython-${PY_VERSION}+${PY_BUILD}-${PY_ARCH}-apple-darwin-install_only.tar.gz" "$PY_FILE"
+fi
+if [ -z "$BUNDLE_FILE" ]; then
+  say "Downloading Agent Keychain..."
+  BUNDLE_FILE="$WORK/bundle.tar.gz"
+  fetch "${BUNDLE_URL_BASE}/agent-keychain-${VERSION}-macos-${ARCH}.tar.gz" "$BUNDLE_FILE"
+fi
+[ -f "$PY_FILE" ] || die "no such file: $PY_FILE"
+[ -f "$BUNDLE_FILE" ] || die "no such file: $BUNDLE_FILE"
+
+# The part that runs as root. It is passed to sudo as text, not as a file, so
+# nothing can swap it between here and there; it uses only system commands by
+# their full path, with a fixed environment; and it trusts the two downloaded
+# files only after copying them where only root can reach and checking their
+# hashes there.
+ROOT_STAGE=$(/bin/cat <<'ROOT'
+set -eu
+umask 022
+bundle_src=$1; py_src=$2; owner=$3; bundle_sha=$4; py_sha=$5; version=$6; py_version=$7
+
+[ "$(/usr/bin/id -u)" = "0" ] || { echo "Error: this step must run as root." >&2; exit 1; }
+/usr/bin/id "$owner" >/dev/null 2>&1 || { echo "Error: no such account: $owner" >&2; exit 1; }
+for f in "$bundle_src" "$py_src"; do
+  if [ -L "$f" ] || [ ! -f "$f" ]; then echo "Error: not a regular file: $f" >&2; exit 1; fi
+done
+
+stage=$(/usr/bin/mktemp -d /private/var/root/agent-keychain-install.XXXXXX)
+trap '/bin/rm -rf "$stage"' EXIT
+/bin/chmod 700 "$stage"
+/bin/cp "$bundle_src" "$stage/bundle.tar.gz"
+/bin/cp "$py_src" "$stage/python.tar.gz"
+
+check() {  # file, expected sha256, what
+  got=$(/usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}')
+  if [ "$got" != "$2" ]; then
+    echo "Error: $3 is not the file this installer was made for." >&2
+    echo "  expected sha256 $2" >&2
+    echo "  got             $got" >&2
+    echo "Nothing was installed." >&2
+    exit 1
+  fi
+}
+check "$stage/bundle.tar.gz" "$bundle_sha" "the Agent Keychain bundle"
+check "$stage/python.tar.gz" "$py_sha" "the Python download"
+
+/bin/mkdir "$stage/py" "$stage/bundle"
+/usr/bin/tar -xzf "$stage/python.tar.gz" -C "$stage/py"
+/usr/bin/tar -xzf "$stage/bundle.tar.gz" -C "$stage/bundle"
+[ -x "$stage/py/python/bin/python3" ] || { echo "Error: the Python download has an unexpected layout." >&2; exit 1; }
+[ -d "$stage/bundle/wheelhouse" ] && [ -f "$stage/bundle/bin/akc-approver" ] \
+  || { echo "Error: the Agent Keychain bundle has an unexpected layout." >&2; exit 1; }
+
+prefix="/Library/Application Support/agent-keychain"
+pydir="$prefix/python/$py_version"
+/bin/mkdir -p "$prefix/python"
+/usr/sbin/chown root:wheel "$prefix" "$prefix/python"
+/bin/chmod 755 "$prefix" "$prefix/python"
+/bin/rm -rf "$pydir.new"
+/bin/mv "$stage/py/python" "$pydir.new"
+/usr/sbin/chown -R root:wheel "$pydir.new"
+/bin/chmod -R go-w "$pydir.new"
+/bin/rm -rf "$pydir"
+/bin/mv "$pydir.new" "$pydir"
+py="$pydir/bin/python3"
+
+/usr/sbin/chown -R root:wheel "$stage/bundle"
+echo "Installing (this takes about a minute)..."
+"$py" -I -m pip install --isolated --quiet --disable-pip-version-check --no-cache-dir --no-index \
+  --only-binary=:all: --find-links "$stage/bundle/wheelhouse" --target "$stage/boot" "agent-keychain==$version"
+"$py" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); sys.argv = ["agent-keychain"] + sys.argv[2:]; from agent_keychain.cli import main; main()' \
+  "$stage/boot" helper install --owner "$owner" --wheelhouse "$stage/bundle/wheelhouse" --python "$py" \
+  --signer "$stage/bundle/bin/akc-approver" --app
+ROOT
+)
+
+say ""
+say "The next step needs your Mac password (sudo). It installs Agent Keychain for"
+say "the account \"$(/usr/bin/id -un)\": a helper under its own account that holds your keys,"
+say "and the app in /Applications."
+say ""
+/usr/bin/sudo /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root LANG=en_US.UTF-8 \
+  /bin/sh -c "$ROOT_STAGE" agent-keychain-install \
+  "$BUNDLE_FILE" "$PY_FILE" "$(/usr/bin/id -un)" "$BUNDLE_SHA" "$PY_SHA" "$VERSION" "$PY_VERSION" \
+  || die "installation did not finish. Nothing else was changed by this script."
+
+say ""
+say "Agent Keychain is installed. Open it from Applications; it walks you through the rest."
+if [ "$OPEN_APP" = "1" ]; then
+  /usr/bin/open "/Applications/Agent Keychain.app" || true
+fi

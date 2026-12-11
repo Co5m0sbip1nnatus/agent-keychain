@@ -100,7 +100,7 @@ def test_doctor_detects_outdated_matcher(isolated_env, capsys):
     code, out = run_doctor(capsys)
 
     assert "outdated matcher" in out
-    assert "differs from packaged version" in out  # stub != packaged source
+    assert "differs from this installation" in out  # stub != rendered launcher
 
 
 def test_doctor_reports_mcp_registration(isolated_env, capsys):
