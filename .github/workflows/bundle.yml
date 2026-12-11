@@ -1,13 +1,20 @@
 name: Build macOS installer
 
 # MANUAL ONLY. Builds what the one-command installer downloads and attaches
-# it to an existing GitHub release:
+# it to a DRAFT GitHub release (published releases of this repository cannot
+# be changed, so the files have to be there before it is published):
 #   agent-keychain-<version>-macos-arm64.tar.gz
 #   agent-keychain-<version>-macos-x86_64.tar.gz
 #   install.sh   (generated with the SHA-256 of both bundles written into it)
 #
-# The release for the tag must already exist. The version in pyproject.toml
-# at that tag is the version that is built.
+# Order: push the tag, create a draft release for it, run this workflow,
+# check the files, publish the release. The version in pyproject.toml at the
+# tag is the version that is built. Each bundle gets a build provenance
+# attestation: `gh attestation verify FILE --repo OWNER/REPO` shows that it
+# was built here from that commit.
+
+permissions:
+  contents: read
 
 on:
   workflow_dispatch:
@@ -26,6 +33,10 @@ jobs:
           - runner: macos-15-intel      # Intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +48,9 @@ jobs:
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
           python scripts/build_bundle.py bundle out
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.arch }}

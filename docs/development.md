@@ -55,7 +55,14 @@ python scripts/build_bundle.py bundle out            # bundle for this Mac's pro
 python scripts/build_bundle.py installer out --arm64 <sha256> --x86_64 <sha256>
 ```
 
-The **Build macOS installer** workflow does this for both processors and attaches the bundles and `install.sh` to an existing GitHub release. The version built is the one in `pyproject.toml` at the tag.
+The **Build macOS installer** workflow does this for both processors and attaches the bundles and `install.sh` to a release. Published releases of this repository cannot be changed, so the order is:
+
+1. Push the tag (`v<version>`, matching `pyproject.toml`).
+2. Create a **draft** release for that tag.
+3. Run **Build macOS installer** with the tag.
+4. Check the three files on the draft, then publish it.
+
+Each bundle carries a build provenance attestation: `gh attestation verify <file> --repo Co5m0sbip1nnatus/agent-keychain` shows it was built by that workflow from that commit.
 
 ## Conventions
 
